@@ -129,7 +129,7 @@ export const HELPER_CALL_LINES: string[] = [
   'ওস্তাদ, সামনে খালি, টান দেন!',
 ];
 
-export type CaptionTone = 'normal' | 'bump' | 'urge1' | 'urge2' | 'urge3' | 'helper';
+export type CaptionTone = 'normal' | 'bump' | 'urge1' | 'urge2' | 'urge3' | 'helper' | 'taunt' | 'fault' | 'repair' | 'fuel';
 
 export interface ActiveCaption {
   id: number;
@@ -165,6 +165,18 @@ export interface HudSnapshot {
   headlightsOn: boolean;
   caption: ActiveCaption | null;
   elapsedSeconds: number;
+  // Village simulation state (fuel, cargo sacks, 5-min fault, mechanic repair)
+  fuel: number; // 0..100
+  cargoWeightKg: number;
+  sackCount: number;
+  faultType: 'none' | 'puncture' | 'engine';
+  repairStage: 'idle' | 'removing_wheel' | 'fetching_wheel' | 'mounting_wheel' | 'fixing_engine' | 'done';
+  repairProgress: number; // 0..1
+  inGarageZone: boolean;
+  inFuelZone: boolean;
+  refueling: boolean;
+  nextGarageDistMeters: number | null;
+  nextFuelDistMeters: number | null;
 }
 
 export interface ControlInput {

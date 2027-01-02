@@ -316,6 +316,124 @@ export class BusAudioEngine {
     }
   }
 
+  /**
+   * Optional offline-safe local SFX loader for Capacitor APK (`./audio/<file>`).
+   * Always falls back immediately to synthesized Web Audio without blocking or throwing.
+   */
+  public playLocalOrSynth(fileName: string, synthFallback: () => void) {
+    if (this.muted) return;
+    try {
+      const a = new Audio(`./audio/${fileName}`);
+      a.volume = 0.7;
+      const p = a.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => synthFallback());
+      }
+    } catch {
+      synthFallback();
+    }
+  }
+
+  /** Light metallic clatter + comedic twang when launching a bicycle or van */
+  public playCycleVanLaunch() {
+    this.playLocalOrSynth('cycle_hit.mp3', () => {
+      if (!this.ctx || !this.masterGain || this.muted) return;
+      const t = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(240, t);
+      osc.frequency.exponentialRampToValueAtTime(620, t + 0.08);
+      osc.frequency.exponentialRampToValueAtTime(110, t + 0.26);
+      g.gain.setValueAtTime(0.18, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.28);
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(t);
+      osc.stop(t + 0.3);
+
+      // Bicycle bell ding!
+      const bell = this.ctx.createOscillator();
+      const bg = this.ctx.createGain();
+      bell.type = 'sine';
+      bell.frequency.setValueAtTime(1980, t + 0.04);
+      bg.gain.setValueAtTime(0.1, t + 0.04);
+      bg.gain.exponentialRampToValueAtTime(0.001, t + 0.32);
+      bell.connect(bg);
+      bg.connect(this.masterGain);
+      bell.start(t + 0.04);
+      bell.stop(t + 0.34);
+    });
+  }
+
+  /** Tire puncture hiss / engine breakdown warning chime */
+  public playFaultAlert(kind: 'puncture' | 'engine') {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const t = this.ctx.currentTime;
+    if (kind === 'puncture' && this.noiseBuffer) {
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const filt = this.ctx.createBiquadFilter();
+      filt.type = 'highpass';
+      filt.frequency.value = 1800;
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.26, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.65);
+      src.connect(filt);
+      filt.connect(g);
+      g.connect(this.masterGain);
+      src.start(t);
+      src.stop(t + 0.68);
+    }
+    // Dual low warning beep
+    for (const offset of [0, 0.26]) {
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(kind === 'puncture' ? 320 : 210, t + offset);
+      g.gain.setValueAtTime(0.09, t + offset);
+      g.gain.exponentialRampToValueAtTime(0.001, t + offset + 0.18);
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(t + offset);
+      osc.stop(t + offset + 0.2);
+    }
+  }
+
+  /** Metallic ratchet / wrench click during garage repair stages */
+  public playWrenchTick() {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const t = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(1420 + Math.random() * 260, t);
+    osc.frequency.exponentialRampToValueAtTime(520, t + 0.05);
+    g.gain.setValueAtTime(0.07, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.06);
+    osc.connect(g);
+    g.connect(this.masterGain);
+    osc.start(t);
+    osc.stop(t + 0.07);
+  }
+
+  /** Subtle warm glug pulse during fuel pump refill */
+  public playFuelGlug() {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const t = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(220, t);
+    osc.frequency.exponentialRampToValueAtTime(340, t + 0.09);
+    g.gain.setValueAtTime(0.05, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.11);
+    osc.connect(g);
+    g.connect(this.masterGain);
+    osc.start(t);
+    osc.stop(t + 0.12);
+  }
+
   public dispose() {
     this.hornActive = false;
     try {

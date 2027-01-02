@@ -34,6 +34,17 @@ import {
   roadCenterX,
   roadHeadingAt,
 } from './worldMath';
+import {
+  CHUNK_LEN_SHARED,
+  FAMILY_BOARDING_LINES_BN,
+  FARE_PER_SACK,
+  PUNCTURE_WHEEL_INDEX,
+  REPAIR_STAGE_LABELS_BN,
+  ServiceZone,
+  VillageSimulationController,
+  getServiceZoneForChunk,
+  pickRandomTaunt,
+} from './villageSimulation';
 
 interface PassengerEntity {
   id: number;
@@ -61,6 +72,11 @@ interface PassengerEntity {
   hailState?: 'idle' | 'waving' | 'missed';
   hailWavePhase?: number;
   hailCalled?: boolean;
+  isFamilyGroup?: boolean;
+  sackCount?: number;
+  sackWeightKg?: number;
+  extraFare?: number;
+  sackMesh?: THREE.Object3D;
 }
 
 interface DustParticle {
@@ -232,6 +248,18 @@ export class GramBanglaBusEngine {
   // Timing & lifecycle
   private frameId = 0;
   private lastTimeMs = 0;
+
+  // Village simulation (cargo sacks, fuel pump, 5-min fault, mechanic garage repair)
+  private village = new VillageSimulationController();
+  private mechanicNpc!: ArticulatedCharacter;
+  private spareWheelProp!: THREE.Group;
+  private detachedWheelProp!: THREE.Group;
+  private sackGeo = new THREE.SphereGeometry(0.24, 9, 7);
+  private sackMat = new THREE.MeshStandardMaterial({ color: '#c4a46b', roughness: 0.94 });
+  private clothBundleMat = new THREE.MeshStandardMaterial({ color: '#b84f5c', roughness: 0.88 });
+  private wrenchTickTimer = 0;
+  private fuelGlugTimer = 0;
+  private engineSmokeTimer = 0;
   private animTime = 0;
   private disposed = false;
 
@@ -483,6 +511,24 @@ export class GramBanglaBusEngine {
       });
     }
 
+    // Mechanic NPC & matching bus wheel props for visible multi-stage garage repairs
+    this.mechanicNpc = createCharacter({
+      seed: 7771,
+      lungiMaps: this.textures.lungiMaps,
+      shirtColor: '#2d5873',
+      lungiIndex: 0,
+    });
+    this.mechanicNpc.group.visible = false;
+    this.scene.add(this.mechanicNpc.group);
+
+    this.spareWheelProp = this.createWheelProp();
+    this.spareWheelProp.visible = false;
+    this.scene.add(this.spareWheelProp);
+
+    this.detachedWheelProp = this.createWheelProp();
+    this.detachedWheelProp.visible = false;
+    this.scene.add(this.detachedWheelProp);
+
     // Initialize bus at Dhaka stand with initial passengers waiting & a few already seated
     this.resetJourney(0, 'title');
 
@@ -663,6 +709,19 @@ export class GramBanglaBusEngine {
     this.helperUrgentTimer = 0;
     this.throttleSmooth = 0;
     this.exhaustAccum = 0;
+    this.village.reset();
+    this.wrenchTickTimer = 0;
+    this.fuelGlugTimer = 0;
+    this.engineSmokeTimer = 0;
+    const targetWheel = this.bus.wheelMeshes[PUNCTURE_WHEEL_INDEX];
+    if (targetWheel) {
+      targetWheel.visible = true;
+      targetWheel.position.x = 0;
+      targetWheel.rotation.z = 0;
+    }
+    if (this.mechanicNpc) this.mechanicNpc.group.visible = false;
+    if (this.spareWheelProp) this.spareWheelProp.visible = false;
+    if (this.detachedWheelProp) this.detachedWheelProp.visible = false;
     for (const s of this.smokePool) {
       s.active = false;
       s.sprite.visible = false;
@@ -735,6 +794,34 @@ export class GramBanglaBusEngine {
     return Math.max(20, d - o);
   }
 
+  private createWheelProp(): THREE.Group {
+    const g = new THREE.Group();
+    const tireMat = new THREE.MeshStandardMaterial({ color: '#1b1d1f', roughness: 0.92 });
+    const rimMat = new THREE.MeshStandardMaterial({ color: '#8f6b47', roughness: 0.65, metalness: 0.4 });
+    const tireGeo = new THREE.CylinderGeometry(0.52, 0.52, 0.28, 18);
+    tireGeo.rotateZ(Math.PI / 2);
+    const rimGeo = new THREE.CylinderGeometry(0.28, 0.28, 0.31, 12);
+    rimGeo.rotateZ(Math.PI / 2);
+    const tire = new THREE.Mesh(tireGeo, tireMat);
+    const rim = new THREE.Mesh(rimGeo, rimMat);
+    tire.castShadow = true;
+    g.add(tire, rim);
+    return g;
+  }
+
+  private createClothSackMesh(sackCount: number, isSpouse: boolean): THREE.Group {
+    const g = new THREE.Group();
+    const mat = isSpouse ? this.clothBundleMat : this.sackMat;
+    for (let s = 0; s < Math.min(2, sackCount); s++) {
+      const sack = new THREE.Mesh(this.sackGeo, mat);
+      sack.scale.set(0.95, 1.32, 0.85);
+      sack.position.set(s === 0 ? 0.26 : -0.24, 0.95, -0.06);
+      sack.castShadow = true;
+      g.add(sack);
+    }
+    return g;
+  }
+
   private spawnWaitingAtStop(stopId: number, count: number) {
     if (this.spawnedStops.has(stopId)) return;
     this.spawnedStops.add(stopId);
@@ -742,12 +829,69 @@ export class GramBanglaBusEngine {
     if (!stop || stopId >= ROUTE_STOPS.length - 1) return;
 
     const baseX = roadCenterX(stop.z) + ROAD_HALF_WIDTH + 1.45;
-    for (let i = 0; i < count; i++) {
+    let i = 0;
+    let spawnedFamily = false;
+    while (i < count) {
+      const destId = this.pickDynamicDestination(stopId);
+      const baseFare = this.computeFare(stopId, destId);
+
+      // Guarantee at least one family group carrying cloth sacks (বউ-বাচ্চা ও কাপড়ের বস্তা) per stop
+      if (!spawnedFamily && i + 2 < count) {
+        spawnedFamily = true;
+        const headSacks = 1 + (stopId % 2 === 0 ? 1 : 0); // 1–2 cloth sacks (bosta)
+        const groupMembers: Array<{ role: 'head' | 'spouse' | 'child'; sacks: number; weight: number }> = [
+          { role: 'head', sacks: headSacks, weight: headSacks * 22 },
+          { role: 'spouse', sacks: 1, weight: 14 },
+          { role: 'child', sacks: 0, weight: 0 },
+        ];
+        for (const m of groupMembers) {
+          const wz = stop.z - 4.2 + i * 1.1 + (Math.random() - 0.5) * 0.25;
+          const wx = baseX + (m.role === 'child' ? -0.35 : 0) + (Math.random() - 0.5) * 0.35;
+          const wy = propGroundHeightAt(wx, wz);
+          const char = createCharacter({
+            seed: stopId * 300 + this.nextPassengerId * 41,
+            lungiMaps: this.textures.lungiMaps,
+            isChild: m.role === 'child',
+            shirtColor: m.role === 'spouse' ? '#a83c59' : m.role === 'child' ? '#e3a634' : '#35664c',
+          });
+          char.poseStand();
+          char.group.position.set(wx, wy, wz);
+          char.group.rotation.y = -Math.PI / 2;
+
+          let sackMesh: THREE.Object3D | undefined;
+          if (m.sacks > 0) {
+            sackMesh = this.createClothSackMesh(m.sacks, m.role === 'spouse');
+            char.group.add(sackMesh);
+          }
+          this.scene.add(char.group);
+
+          const extraFare = m.sacks * FARE_PER_SACK;
+          this.passengers.push({
+            id: this.nextPassengerId++,
+            char,
+            destStopId: destId,
+            originStopId: stopId,
+            fare: baseFare,
+            seatIndex: -1,
+            state: 'waiting',
+            walkPhase: Math.random() * 6.28,
+            targetLocal: new THREE.Vector3(),
+            worldPos: new THREE.Vector3(wx, wy, wz),
+            timer: i * 0.4,
+            isFamilyGroup: true,
+            sackCount: m.sacks,
+            sackWeightKg: m.weight,
+            extraFare,
+            sackMesh,
+          });
+          i++;
+        }
+        continue;
+      }
+
       const wz = stop.z - 4.0 + i * 1.15 + (Math.random() - 0.5) * 0.4;
       const wx = baseX + (Math.random() - 0.5) * 0.7;
       const wy = propGroundHeightAt(wx, wz);
-      const destId = this.pickDynamicDestination(stopId);
-      const fare = this.computeFare(stopId, destId);
 
       const char = createCharacter({
         seed: stopId * 300 + this.nextPassengerId * 41,
@@ -763,7 +907,7 @@ export class GramBanglaBusEngine {
         char,
         destStopId: destId,
         originStopId: stopId,
-        fare,
+        fare: baseFare,
         seatIndex: -1,
         state: 'waiting',
         walkPhase: Math.random() * 6.28,
@@ -771,6 +915,7 @@ export class GramBanglaBusEngine {
         worldPos: new THREE.Vector3(wx, wy, wz),
         timer: i * 0.4,
       });
+      i++;
     }
   }
 
@@ -921,6 +1066,7 @@ export class GramBanglaBusEngine {
       this.hailCaptionCooldown = Math.max(0, this.hailCaptionCooldown - dt);
       this.traffic.update(dt, this.busPos, this.busHeading, this.busSpeed, n);
       this.updateDrivingPhysics(dt);
+      this.updateServiceZonesAndRepair(dt);
       this.updateHailPassengers(dt);
       this.updatePassengerFlow(dt);
       this.updatePatienceUrging(dt);
@@ -989,27 +1135,76 @@ export class GramBanglaBusEngine {
     const keySteerL = this.keysHeld.has('KeyA') || this.keysHeld.has('ArrowLeft') ? -1 : 0;
     const keySteerR = this.keysHeld.has('KeyD') || this.keysHeld.has('ArrowRight') ? 1 : 0;
 
-    const throttle = Math.max(keyGas, this.externalInput.throttle);
+    const rawThrottle = Math.max(keyGas, this.externalInput.throttle);
+    const hasFuel = this.village.fuel > 0;
+    const throttle = hasFuel ? rawThrottle : 0;
     const brake = Math.max(keyBrake, this.externalInput.brake);
     const rawSteer = keySteerL + keySteerR !== 0 ? keySteerL + keySteerR : this.externalInput.steer;
 
-    // Smooth steering with auto-centering
-    const steerTarget = THREE.MathUtils.clamp(rawSteer, -1, 1);
-    this.steerAngle = THREE.MathUtils.damp(this.steerAngle, steerTarget, steerTarget !== 0 ? 6.5 : 4.2, dt);
+    // 5-minute (300s) fault trigger (puncture or engine breakdown, once per cycle)
+    const triggeredFault = this.village.stepFaultTimer(dt);
+    if (triggeredFault && triggeredFault !== 'none') {
+      this.audio.playFaultAlert(triggeredFault);
+      this.shockExprTimer = Math.max(this.shockExprTimer, 2.2);
+      if (triggeredFault === 'puncture') {
+        this.showCaption('সতর্কতা', 'পেছনের চাকা পাংচার হয়েছে! আস্তে চালিয়ে মিস্ত্রি গ্যারেজে থামুন!', 'fault', 6.5);
+      } else {
+        this.showCaption('সতর্কতা', 'ইঞ্জিনে সমস্যা হয়েছে! মিস্ত্রি গ্যারেজে নিয়ে মেরামত করুন!', 'fault', 6.5);
+      }
+    }
 
-    // Auto-close warning if driving with door open (realistic rural bus often moves slowly, gentle speed cap)
+    // Smooth steering with auto-centering (+ gentle left pull if RL tire is punctured)
+    const puncturePull = this.village.faultType === 'puncture' ? -0.14 * Math.min(1, Math.abs(this.busSpeed) / 6) : 0;
+    const steerTarget = THREE.MathUtils.clamp(rawSteer + puncturePull, -1, 1);
+    this.steerAngle = THREE.MathUtils.damp(this.steerAngle, steerTarget, rawSteer !== 0 ? 6.5 : 4.2, dt);
+
+    // Fuel consumption & pump refill (cargo cloth sacks slightly increase consumption!)
+    const curKmh = Math.abs(this.busSpeed * 3.6);
+    const atPumpStopped = this.village.inFuelZone && curKmh < 3.5;
+    const fuelRes = this.village.stepFuel(dt, throttle, curKmh, atPumpStopped);
+    if (fuelRes.emptyJustNow) {
+      this.showCaption('সতর্কতা', 'জ্বালানি শেষ! পাম্পে যান।', 'fuel', 6.0);
+    } else if (fuelRes.lowJustNow) {
+      this.showCaption('হেলপার', 'ওস্তাদ, তেল কমে গেছে! সামনে ফিলিং স্টেশনে থামুন।', 'fuel', 5.0);
+    } else if (fuelRes.refueledFullJustNow) {
+      this.audio.playBellChime();
+      this.showCaption('পাম্প কর্মী', 'ফুল ট্যাংক ডিজেল ভরা হয়ে গেছে! যান ওস্তাদ!', 'fuel', 4.0);
+    } else if (this.village.refueling) {
+      this.fuelGlugTimer -= dt;
+      if (this.fuelGlugTimer <= 0) {
+        this.fuelGlugTimer = 0.28;
+        this.audio.playFuelGlug();
+      }
+    }
+    if (!hasFuel && rawThrottle > 0.1 && this.bumpCaptionCooldown <= 0) {
+      this.bumpCaptionCooldown = 3.5;
+      this.showCaption('সতর্কতা', 'জ্বালানি শেষ! তেল ছাড়া গাড়ি চলবে না — পাম্পে যান!', 'fuel', 4.0);
+    }
+
+    // Auto-close warning / limp speed limits on puncture or engine fault
     const dir = this.reverseGear ? -1 : 1;
-    const maxSpeed = this.reverseGear ? 7.5 : 22.5; // ~81 km/h top speed on rural kacha road
+    let maxSpeed = this.reverseGear ? 7.5 : 22.5; // ~81 km/h top speed on rural kacha road
+    if (this.village.faultType === 'puncture') {
+      maxSpeed = Math.min(maxSpeed, 9.0); // ~32 km/h limp speed
+    } else if (this.village.faultType === 'engine') {
+      maxSpeed = Math.min(maxSpeed, 7.8); // ~28 km/h limp speed
+    }
 
     // Compute road center offset for shoulder drag & hill barrier
     const cx = roadCenterX(this.busPos.z);
     const distFromCenter = Math.abs(this.busPos.x - cx);
     const onShoulder = distFromCenter > ROAD_HALF_WIDTH + 0.35;
 
-    // Acceleration / brake-reverse / rolling drag
+    // Acceleration / brake-reverse / rolling drag (cargo bosta weight adds subtle heaviness)
+    const massFactor = 1 / (1 + this.village.cargoWeightKg / 2600);
+    const engineSputter =
+      this.village.faultType === 'engine'
+        ? 0.52 + 0.48 * Math.max(0, Math.sin(this.animTime * 9.5))
+        : 1.0;
+
     let accel = 0;
     if (throttle > 0) {
-      accel += dir * throttle * 5.8 * (this.reverseGear ? 0.65 : 1.0);
+      accel += dir * throttle * 5.8 * massFactor * engineSputter * (this.reverseGear ? 0.65 : 1.0);
     }
     if (brake > 0) {
       if (this.busSpeed > 0.35) {
@@ -1035,6 +1230,29 @@ export class GramBanglaBusEngine {
     }
 
     this.busSpeed = THREE.MathUtils.clamp(this.busSpeed + accel * dt, -7.5, maxSpeed);
+
+    // Puncture wheel wobble visual + subtle chassis shake while limping
+    const punctureWheel = this.bus.wheelMeshes[PUNCTURE_WHEEL_INDEX];
+    if (this.village.faultType === 'puncture' && this.village.repairStage === 'idle') {
+      this.village.faultWobblePhase += dt * (4 + Math.abs(this.busSpeed) * 1.4);
+      if (punctureWheel && punctureWheel.visible) {
+        punctureWheel.rotation.z = Math.sin(this.village.faultWobblePhase) * 0.16;
+      }
+      if (Math.abs(this.busSpeed) > 1.2) {
+        this.suspVelRoll += Math.sin(this.village.faultWobblePhase) * 0.4 * dt;
+      }
+    } else if (punctureWheel && punctureWheel.visible && this.village.repairStage === 'idle') {
+      punctureWheel.rotation.z = THREE.MathUtils.damp(punctureWheel.rotation.z, 0, 8, dt);
+    }
+
+    // Engine fault smoke puffs while driving or being repaired
+    if (this.village.faultType === 'engine') {
+      this.engineSmokeTimer -= dt;
+      if (this.engineSmokeTimer <= 0) {
+        this.engineSmokeTimer = 0.25;
+        this.spawnExhaustPuff(0.08, 0.9, true);
+      }
+    }
 
     // Ackermann-inspired bus turn rate
     const speedFactor = Math.min(1, Math.abs(this.busSpeed) / 4.5);
@@ -1354,13 +1572,21 @@ export class GramBanglaBusEngine {
         }
 
         if (t >= 1) {
-          // Fully inside doorway landing — credit fare & transition to central aisle -> assigned seat!
+          // Fully inside doorway landing — credit fare (+ cloth sack extra fare & cargo weight!) & walk to seat
           if (!p.fareCollected) {
             p.fareCollected = true;
-            this.totalFareEarned += p.fare;
+            const bonus = p.extraFare ?? 0;
+            this.totalFareEarned += p.fare + bonus;
             this.totalPassengersCarried += 1;
-            const lines = BOARDING_LINES_BY_DEST[p.destStopId] ?? BOARDING_LINES_BY_DEST[8];
-            this.showCaption('যাত্রী', pickRandom(lines), 'normal', 3.4);
+            if ((p.sackCount ?? 0) > 0 || (p.sackWeightKg ?? 0) > 0) {
+              this.village.addCargo(p.sackCount ?? 0, p.sackWeightKg ?? 0);
+            }
+            if (p.isFamilyGroup && (p.sackCount ?? 0) > 0) {
+              this.showCaption('যাত্রী (পরিবার)', pickRandom(FAMILY_BOARDING_LINES_BN), 'normal', 3.8);
+            } else {
+              const lines = BOARDING_LINES_BY_DEST[p.destStopId] ?? BOARDING_LINES_BY_DEST[8];
+              this.showCaption('যাত্রী', pickRandom(lines), 'normal', 3.4);
+            }
           }
           p.state = 'walkingToSeat';
         }
@@ -1402,6 +1628,11 @@ export class GramBanglaBusEngine {
           cur.copy(p.targetLocal);
           p.char.group.rotation.y = 0;
           p.char.poseSit();
+          // Tuck cloth sacks neatly beside/on lap while seated
+          if (p.sackMesh) {
+            p.sackMesh.position.set(0, -0.34, 0.24);
+            p.sackMesh.scale.setScalar(0.75);
+          }
           p.state = 'seated';
         }
       } else if (p.state === 'walkingOut') {
@@ -1476,7 +1707,14 @@ export class GramBanglaBusEngine {
         }
 
         if (t >= 1) {
-          // Stepped cleanly outside onto road shoulder -> transfer to world space & walk away
+          // Stepped cleanly outside onto road shoulder -> unload cargo sacks & transfer to world space
+          if ((p.sackCount ?? 0) > 0 || (p.sackWeightKg ?? 0) > 0) {
+            this.village.removeCargo(p.sackCount ?? 0, p.sackWeightKg ?? 0);
+          }
+          if (p.sackMesh) {
+            p.sackMesh.position.set(0, 0, 0);
+            p.sackMesh.scale.setScalar(1);
+          }
           p.char.group.parent?.remove(p.char.group);
           this.scene.add(p.char.group);
           p.worldPos.copy(doorOuterWorld);
@@ -1857,6 +2095,197 @@ export class GramBanglaBusEngine {
     }
   }
 
+  private updateServiceZonesAndRepair(dt: number) {
+    const absKmh = Math.abs(this.busSpeed * 3.6);
+    const curChunk = Math.floor(this.busPos.z / CHUNK_LEN_SHARED);
+    let garageZone: ServiceZone | null = null;
+    let fuelZone: ServiceZone | null = null;
+
+    for (let c = Math.max(1, curChunk - 1); c <= curChunk + 1; c++) {
+      const z = getServiceZoneForChunk(c);
+      if (!z) continue;
+      if (
+        Math.abs(this.busPos.x - z.x) <= z.halfW &&
+        Math.abs(this.busPos.z - z.z) <= z.halfL
+      ) {
+        if (z.kind === 'garage') garageZone = z;
+        else fuelZone = z;
+      }
+    }
+
+    this.village.inGarageZone = garageZone !== null;
+    this.village.inFuelZone = fuelZone !== null;
+
+    const stopped = absKmh < 3.5;
+    const prevStage = this.village.repairStage;
+    const res = this.village.stepRepair(dt, garageZone, stopped);
+
+    if (res.stageChanged) {
+      if (res.completedNow) {
+        this.audio.playBellChime();
+        const doneMsg =
+          res.clearedFault === 'puncture'
+            ? 'চাকা বদলানো শেষ! নিরাপদে যান ওস্তাদ!'
+            : 'ইঞ্জিন ঠিক করা হয়ে গেছে! নিরাপদে যান ওস্তাদ!';
+        this.showCaption('রহিম মিস্ত্রি', doneMsg, 'repair', 4.8);
+      } else if (res.stage !== 'idle') {
+        const label = REPAIR_STAGE_LABELS_BN[res.stage];
+        if (label) this.showCaption('রহিম মিস্ত্রি', label, 'repair', 3.4);
+      }
+    }
+
+    // Drive visible multi-stage mechanic NPC + Three.js wheel removal/fetching/mounting animation
+    const wheelGroup = this.bus.wheelMeshes[PUNCTURE_WHEEL_INDEX];
+    const activeZone = this.village.activeRepairZone;
+    const stage = this.village.repairStage;
+
+    if (!activeZone || stage === 'idle' || stage === 'done') {
+      if (wheelGroup) {
+        wheelGroup.visible = true;
+        wheelGroup.position.x = THREE.MathUtils.damp(wheelGroup.position.x, 0, 10, dt);
+      }
+      this.mechanicNpc.group.visible = false;
+      this.spareWheelProp.visible = false;
+      this.detachedWheelProp.visible = false;
+      return;
+    }
+
+    const fwdX = Math.sin(this.busHeading);
+    const fwdZ = Math.cos(this.busHeading);
+    const leftX = Math.cos(this.busHeading);
+    const leftZ = -Math.sin(this.busHeading);
+    const t = this.village.getStageLocalT();
+
+    // Garage spare-pickup anchor inside shed doorway
+    const garagePickupX = activeZone.buildingX - 0.6;
+    const garagePickupZ = activeZone.z + 1.8;
+
+    // Target RL wheel axle world pos (+1.12, 0.52, -2.75 in bus root space)
+    const wheelWorldX = this.busPos.x + leftX * 1.12 - fwdX * 2.75;
+    const wheelWorldZ = this.busPos.z + leftZ * 1.12 - fwdZ * 2.75;
+    const wheelWorkX = this.busPos.x + leftX * 1.98 - fwdX * 2.75;
+    const wheelWorkZ = this.busPos.z + leftZ * 1.98 - fwdZ * 2.75;
+    const wheelWorkY = groundHeightAt(wheelWorkX, wheelWorkZ);
+
+    this.mechanicNpc.group.visible = true;
+    this.mechanicNpc.setExpression('urgent');
+
+    this.wrenchTickTimer -= dt;
+    if (
+      (stage === 'removing_wheel' || stage === 'mounting_wheel' || stage === 'fixing_engine') &&
+      this.wrenchTickTimer <= 0
+    ) {
+      this.wrenchTickTimer = 0.52;
+      this.audio.playWrenchTick();
+    }
+
+    if (stage === 'removing_wheel') {
+      // Mechanic works at RL axle -> wheel slides off & vanishes while detached wheel rests beside bus
+      this.mechanicNpc.group.position.set(wheelWorkX, wheelWorkY, wheelWorkZ);
+      this.mechanicNpc.group.rotation.y = this.busHeading - Math.PI / 2;
+      this.mechanicNpc.poseStand();
+      this.mechanicNpc.rightArmPivot.rotation.set(-1.1 + Math.sin(this.animTime * 11) * 0.45, 0, -0.2);
+      this.mechanicNpc.leftArmPivot.rotation.set(-0.9, 0, 0.2);
+      this.mechanicNpc.body.rotation.x = 0.34;
+      this.spareWheelProp.visible = false;
+
+      if (t < 0.72) {
+        if (wheelGroup) {
+          wheelGroup.visible = true;
+          wheelGroup.position.x = (t / 0.72) * 0.52;
+        }
+        this.detachedWheelProp.visible = false;
+      } else {
+        if (wheelGroup) {
+          wheelGroup.visible = false;
+          wheelGroup.position.x = 0;
+        }
+        this.detachedWheelProp.visible = true;
+        this.detachedWheelProp.position.set(wheelWorldX + leftX * 0.92, wheelWorkY + 0.2, wheelWorldZ + leftZ * 0.92);
+        this.detachedWheelProp.rotation.set(0, this.busHeading, Math.PI / 2 - 0.12);
+      }
+    } else if (stage === 'fetching_wheel') {
+      // Wheel remains off; mechanic walks into garage shed (0..0.48), brings spare wheel back (0.48..1)
+      if (wheelGroup) wheelGroup.visible = false;
+      this.detachedWheelProp.visible = true;
+      this.detachedWheelProp.position.set(wheelWorldX + leftX * 1.15, wheelWorkY + 0.16, wheelWorldZ + leftZ * 1.15);
+      this.detachedWheelProp.rotation.set(0, this.busHeading, Math.PI / 2);
+
+      const goingToGarage = t < 0.48;
+      const u = goingToGarage ? t / 0.48 : (t - 0.48) / 0.52;
+      const mx = goingToGarage
+        ? THREE.MathUtils.lerp(wheelWorkX, garagePickupX, u)
+        : THREE.MathUtils.lerp(garagePickupX, wheelWorkX, u);
+      const mz = goingToGarage
+        ? THREE.MathUtils.lerp(wheelWorkZ, garagePickupZ, u)
+        : THREE.MathUtils.lerp(garagePickupZ, wheelWorkZ, u);
+      const my = groundHeightAt(mx, mz);
+      this.mechanicNpc.group.position.set(mx, my, mz);
+      this.mechanicNpc.group.rotation.y = Math.atan2(
+        goingToGarage ? garagePickupX - wheelWorkX : wheelWorkX - garagePickupX,
+        goingToGarage ? garagePickupZ - wheelWorkZ : wheelWorkZ - garagePickupZ
+      );
+      this.mechanicNpc.poseWalk(this.animTime * 8.2, 0.9);
+      this.mechanicNpc.body.rotation.x = 0.08;
+
+      if (!goingToGarage) {
+        // Carry/roll spare wheel right in front of the mechanic
+        this.spareWheelProp.visible = true;
+        this.spareWheelProp.position.set(
+          mx + Math.sin(this.mechanicNpc.group.rotation.y) * 0.52,
+          my + 0.52,
+          mz + Math.cos(this.mechanicNpc.group.rotation.y) * 0.52
+        );
+        this.spareWheelProp.rotation.set(this.animTime * 5.2, this.mechanicNpc.group.rotation.y, 0);
+      } else {
+        this.spareWheelProp.visible = false;
+      }
+    } else if (stage === 'mounting_wheel') {
+      this.mechanicNpc.group.position.set(wheelWorkX, wheelWorkY, wheelWorkZ);
+      this.mechanicNpc.group.rotation.y = this.busHeading - Math.PI / 2;
+      this.mechanicNpc.poseStand();
+      this.mechanicNpc.rightArmPivot.rotation.set(-1.1 + Math.sin(this.animTime * 12) * 0.45, 0, -0.2);
+      this.mechanicNpc.leftArmPivot.rotation.set(-0.9, 0, 0.2);
+      this.mechanicNpc.body.rotation.x = 0.34;
+      this.detachedWheelProp.visible = false;
+
+      if (t < 0.78) {
+        if (wheelGroup) wheelGroup.visible = false;
+        this.spareWheelProp.visible = true;
+        const slideOut = (1 - t / 0.78) * 0.55;
+        this.spareWheelProp.position.set(
+          wheelWorldX + leftX * slideOut,
+          groundHeightAt(wheelWorldX, wheelWorldZ) + 0.52,
+          wheelWorldZ + leftZ * slideOut
+        );
+        this.spareWheelProp.rotation.set(0, this.busHeading, 0);
+      } else {
+        this.spareWheelProp.visible = false;
+        if (wheelGroup) {
+          wheelGroup.visible = true;
+          wheelGroup.position.x = 0;
+          wheelGroup.rotation.z = 0;
+        }
+      }
+    } else if (stage === 'fixing_engine') {
+      // Mechanic works at the front-left nose/engine hood
+      const hoodX = this.busPos.x + leftX * 1.65 + fwdX * 4.5;
+      const hoodZ = this.busPos.z + leftZ * 1.65 + fwdZ * 4.5;
+      this.mechanicNpc.group.position.set(hoodX, groundHeightAt(hoodX, hoodZ), hoodZ);
+      this.mechanicNpc.group.rotation.y = this.busHeading - Math.PI / 2;
+      this.mechanicNpc.poseStand();
+      this.mechanicNpc.rightArmPivot.rotation.set(-1.2 + Math.sin(this.animTime * 10) * 0.4, 0, -0.22);
+      this.mechanicNpc.leftArmPivot.rotation.set(-0.95, 0, 0.22);
+      this.mechanicNpc.body.rotation.x = 0.3;
+      this.spareWheelProp.visible = false;
+      this.detachedWheelProp.visible = false;
+    }
+
+    if (prevStage !== stage) {
+      this.emitSnapshot();
+    }
+  }
+
   private resolveCollisions() {
     const busHalfW = 1.26;
     const busHalfL = 5.1;
@@ -1885,10 +2314,42 @@ export class GramBanglaBusEngine {
       const ox = busHalfW + vHalfX - Math.abs(lx);
       const oz = busHalfL + vHalfZ - Math.abs(lz);
 
+      // Skip already-launched airborne bicycles/vans
+      if (v.launched) continue;
+
       if (ox > 0 && oz > 0) {
         const contactX = (this.busPos.x + v.pos.x) * 0.5;
         const contactZ = (this.busPos.z + v.pos.z) * 0.5;
         const contactY = Math.max(this.busPos.y, v.pos.y) + 0.8;
+
+        // 1a. Light bicycle / van collision: launch vehicle flying off, DO NOT hard-brake bus!
+        if (v.kind === 'bicycle' || v.kind === 'rickshaw_van' || v.kind === 'pa_van') {
+          if (v.hitCooldown <= 0) {
+            const sideSign = lx >= 0 ? 1 : -1;
+            const fwdLaunch = Math.max(8.5, Math.abs(this.busSpeed) * 1.18);
+            const sideLaunch = 5.5 + Math.random() * 4.0;
+            const impulse = new THREE.Vector3(
+              fwdX * fwdLaunch + leftX * sideSign * sideLaunch,
+              6.8 + Math.random() * 4.2,
+              fwdZ * fwdLaunch + leftZ * sideSign * sideLaunch
+            );
+            const spin = new THREE.Vector3(
+              (Math.random() - 0.5) * 10,
+              (Math.random() - 0.5) * 9,
+              sideSign * (8 + Math.random() * 5)
+            );
+            this.traffic.launchVehicle(v, impulse, spin);
+
+            // Only light speed decay (~0.92x) & light camera shake — never hard brake!
+            this.busSpeed *= 0.92;
+            this.camShake = Math.min(1, this.camShake + 0.16);
+            this.audio.playCycleVanLaunch();
+            this.spawnImpactEffects(contactX, contactY, contactZ, 0.35);
+            const speaker = v.kind === 'bicycle' ? 'সাইকেল আরোহী' : 'ভ্যানচালক';
+            this.showCaption(speaker, pickRandomTaunt(v.kind), 'taunt', 4.2);
+          }
+          continue;
+        }
 
         // Separate along minimum penetration axis (heavy bus pushes lighter vehicle more)
         const lighterShare = v.kind === 'bus' ? 0.5 : v.kind === 'microbus' ? 0.65 : 0.82;
@@ -2269,6 +2730,7 @@ export class GramBanglaBusEngine {
       headlightsOn: this.headlightsOn,
       caption: this.caption,
       elapsedSeconds: Math.floor(this.elapsedSeconds),
+      ...this.village.buildSnapshot(this.busPos.z),
     });
   }
 
@@ -2406,6 +2868,9 @@ export class GramBanglaBusEngine {
     this.moonMesh.geometry.dispose();
     (this.moonMesh.material as THREE.Material).dispose();
     (this.moonHalo.material as THREE.Material).dispose();
+    this.sackGeo.dispose();
+    this.sackMat.dispose();
+    this.clothBundleMat.dispose();
     this.world.dispose();
     this.audio.dispose();
     this.textures.dispose();

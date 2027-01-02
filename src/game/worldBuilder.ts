@@ -15,6 +15,7 @@ import {
   roadHeadingAt,
 } from './worldMath';
 import { ArticulatedCharacter, createCharacter } from './characters';
+import { ServiceZone, getServiceZoneForChunk } from './villageSimulation';
 
 export interface AnimatedActor {
   char: ArticulatedCharacter;
@@ -515,6 +516,30 @@ export class RuralWorldManager {
       }
     }
 
+    // 6b. ROADSIDE MECHANIC GARAGE & FUEL PUMP ZONES (shared deterministic coordinates)
+    const serviceZone = getServiceZoneForChunk(chunkIdx);
+    if (serviceZone) {
+      if (serviceZone.kind === 'garage') {
+        group.add(this.buildMechanicGarage(serviceZone, lanterns, signMats, disposables));
+        colliders.push({
+          x: serviceZone.buildingX + 1.2,
+          z: serviceZone.z,
+          halfW: 2.3,
+          halfL: 4.5,
+          label: 'garage_shed',
+        });
+      } else {
+        group.add(this.buildFuelPump(serviceZone, lanterns, signMats, disposables));
+        colliders.push({
+          x: serviceZone.buildingX + 1.5,
+          z: serviceZone.z,
+          halfW: 2.2,
+          halfL: 4.8,
+          label: 'fuel_station',
+        });
+      }
+    }
+
     // 7. RANDOMIZED RURAL LANDMARKS (School / Madrasa / Haat-Bazaar)
     const lmRand = hash1D(chunkIdx * 17.9 + 5.1);
     const lmZ = zStart + 42 + lmRand * 32;
@@ -546,7 +571,8 @@ export class RuralWorldManager {
       const variant = TEA_STALL_VARIANTS[variantIdx];
       const side: -1 | 1 = spawnTea > 0.64 ? -1 : 1;
       const stallZ = zStart + 24 + hash1D(chunkIdx * 19.7) * 72;
-      if (!this.isNearAnyStop(stallZ, 20)) {
+      const overlapsService = serviceZone && side === 1 && Math.abs(stallZ - serviceZone.z) < 22;
+      if (!this.isNearAnyStop(stallZ, 20) && !overlapsService) {
         const stall = this.buildTeaStall(variant, stallZ, side, chunkIdx, actors, lanterns, signMats, disposables);
         group.add(stall);
         colliders.push({
@@ -1166,6 +1192,237 @@ export class RuralWorldManager {
     const sign = new THREE.Mesh(new THREE.PlaneGeometry(5.0, 1.25), signMat);
     sign.position.set(0, 3.5, 1.8);
     g.add(sign);
+
+    return g;
+  }
+
+  private buildMechanicGarage(
+    zone: ServiceZone,
+    lanterns: Array<{ pos: THREE.Vector3; glow: THREE.Sprite }>,
+    signMats: THREE.MeshStandardMaterial[],
+    disposables: Array<{ dispose: () => void }>
+  ): THREE.Group {
+    const g = new THREE.Group();
+    const y = propGroundHeightAt(zone.buildingX, zone.z);
+    g.position.set(zone.buildingX, y, zone.z);
+
+    // Concrete work apron extending slightly toward the pull-over bay
+    const apronMat = new THREE.MeshStandardMaterial({ color: '#6b6760', roughness: 0.94 });
+    const bayMat = new THREE.MeshStandardMaterial({ color: '#d9a43b', roughness: 0.8 });
+    const wallMat = new THREE.MeshStandardMaterial({ color: '#395a6e', roughness: 0.82 });
+    const accentMat = new THREE.MeshStandardMaterial({ color: '#b94836', roughness: 0.72 });
+    const tireMat = new THREE.MeshStandardMaterial({ color: '#1f2022', roughness: 0.9 });
+    disposables.push(apronMat, bayMat, wallMat, accentMat, tireMat);
+
+    const apron = new THREE.Mesh(new THREE.BoxGeometry(5.6, 0.14, 9.4), apronMat);
+    apron.position.set(0.5, 0.05, 0);
+    g.add(apron);
+
+    // Painted roadside repair bay rectangle (offset from buildingX back to zone.x)
+    const bayLocalX = zone.x - zone.buildingX;
+    const bayStripGeo = new THREE.BoxGeometry(0.18, 0.05, 11.2);
+    const bayEndGeo = new THREE.BoxGeometry(4.2, 0.05, 0.18);
+    disposables.push(bayStripGeo, bayEndGeo);
+    const b1 = new THREE.Mesh(bayStripGeo, bayMat);
+    b1.position.set(bayLocalX + 1.85, 0.02, 0);
+    const b2 = new THREE.Mesh(bayStripGeo, bayMat);
+    b2.position.set(bayLocalX - 1.85, 0.02, 0);
+    const b3 = new THREE.Mesh(bayEndGeo, bayMat);
+    b3.position.set(bayLocalX, 0.02, 5.5);
+    const b4 = new THREE.Mesh(bayEndGeo, bayMat);
+    b4.position.set(bayLocalX, 0.02, -5.5);
+    g.add(b1, b2, b3, b4);
+
+    // Garage back & side walls + corrugated tin roof
+    const backWall = new THREE.Mesh(new THREE.BoxGeometry(0.28, 3.2, 8.8), wallMat);
+    backWall.position.set(2.8, 1.6, 0);
+    backWall.castShadow = true;
+    g.add(backWall);
+
+    for (const sz of [-4.25, 4.25]) {
+      const sideWall = new THREE.Mesh(new THREE.BoxGeometry(4.2, 3.1, 0.25), wallMat);
+      sideWall.position.set(0.8, 1.55, sz);
+      g.add(sideWall);
+    }
+
+    const roof = new THREE.Mesh(new THREE.BoxGeometry(5.8, 0.22, 9.6), this.tinMat);
+    roof.position.set(0.6, 3.35, 0);
+    roof.rotation.z = -0.09;
+    roof.castShadow = true;
+    g.add(roof);
+
+    // Spare tire stacks inside garage
+    const tireGeo = new THREE.CylinderGeometry(0.46, 0.46, 0.26, 12);
+    disposables.push(tireGeo);
+    for (let i = 0; i < 3; i++) {
+      const t = new THREE.Mesh(tireGeo, tireMat);
+      t.position.set(1.6, 0.25 + i * 0.27, -2.6);
+      g.add(t);
+    }
+    const spareLean = new THREE.Mesh(tireGeo, tireMat);
+    spareLean.rotation.z = Math.PI / 2 - 0.16;
+    spareLean.position.set(1.4, 0.56, 2.1);
+    g.add(spareLean);
+
+    // Oil drum & toolbox
+    const drumGeo = new THREE.CylinderGeometry(0.28, 0.28, 0.86, 10);
+    disposables.push(drumGeo);
+    const drum = new THREE.Mesh(drumGeo, accentMat);
+    drum.position.set(1.7, 0.52, -0.5);
+    g.add(drum);
+
+    // Prominent Bangla signboard
+    const signTex = createSignTexture(
+      zone.labelBn,
+      'চাকা পাংচার • ইঞ্জিন মেরামত',
+      '#1e3f52',
+      '#fff1c9',
+      '#e59e38',
+      this.maxAnisotropy
+    );
+    disposables.push(signTex);
+    const signMat = new THREE.MeshStandardMaterial({
+      map: signTex,
+      roughness: 0.58,
+      emissive: '#f5d280',
+      emissiveMap: signTex,
+      emissiveIntensity: 0,
+    });
+    disposables.push(signMat);
+    signMats.push(signMat);
+
+    const sign = new THREE.Mesh(new THREE.BoxGeometry(0.14, 1.35, 5.8), signMat);
+    sign.position.set(-2.15, 3.85, 0);
+    g.add(sign);
+
+    // Overhead warm garage bulb for Night Mode
+    const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.12, 8, 8), this.lanternBulbMat);
+    bulb.position.set(-1.35, 2.9, 0);
+    g.add(bulb);
+    const glow = new THREE.Sprite(this.lanternGlowMat);
+    glow.position.set(-1.35, 2.9, 0);
+    glow.scale.set(4.2, 4.2, 1);
+    glow.visible = false;
+    g.add(glow);
+    lanterns.push({ pos: new THREE.Vector3(zone.buildingX - 1.35, y + 2.9, zone.z), glow });
+
+    // Roadside pull-over beacon pole so drivers spot mechanic easily from far away
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.07, 4.4, 6), this.darkWoodMat);
+    pole.position.set(-2.8, 2.2, -5.2);
+    g.add(pole);
+    const beacon = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.85, 1.9), signMat);
+    beacon.position.set(-2.8, 4.1, -5.2);
+    g.add(beacon);
+
+    return g;
+  }
+
+  private buildFuelPump(
+    zone: ServiceZone,
+    lanterns: Array<{ pos: THREE.Vector3; glow: THREE.Sprite }>,
+    signMats: THREE.MeshStandardMaterial[],
+    disposables: Array<{ dispose: () => void }>
+  ): THREE.Group {
+    const g = new THREE.Group();
+    const y = propGroundHeightAt(zone.buildingX, zone.z);
+    g.position.set(zone.buildingX, y, zone.z);
+
+    const padMat = new THREE.MeshStandardMaterial({ color: '#5c5e5a', roughness: 0.92 });
+    const canopyMat = new THREE.MeshStandardMaterial({ color: '#1f6a46', roughness: 0.62 });
+    const trimMat = new THREE.MeshStandardMaterial({ color: '#f2c14e', roughness: 0.55 });
+    const pumpRedMat = new THREE.MeshStandardMaterial({ color: '#c43e32', roughness: 0.48 });
+    const whiteMat = new THREE.MeshStandardMaterial({ color: '#ece7da', roughness: 0.55 });
+    disposables.push(padMat, canopyMat, trimMat, pumpRedMat, whiteMat);
+
+    // Concrete pad
+    const pad = new THREE.Mesh(new THREE.BoxGeometry(5.2, 0.16, 10.6), padMat);
+    pad.position.set(0.5, 0.06, 0);
+    g.add(pad);
+
+    // Painted green/yellow roadside fuel bay
+    const bayLocalX = zone.x - zone.buildingX;
+    const bayStripGeo = new THREE.BoxGeometry(0.18, 0.05, 11.4);
+    const bayEndGeo = new THREE.BoxGeometry(4.2, 0.05, 0.18);
+    disposables.push(bayStripGeo, bayEndGeo);
+    const b1 = new THREE.Mesh(bayStripGeo, trimMat);
+    b1.position.set(bayLocalX + 1.85, 0.02, 0);
+    const b2 = new THREE.Mesh(bayStripGeo, trimMat);
+    b2.position.set(bayLocalX - 1.85, 0.02, 0);
+    const b3 = new THREE.Mesh(bayEndGeo, trimMat);
+    b3.position.set(bayLocalX, 0.02, 5.6);
+    const b4 = new THREE.Mesh(bayEndGeo, trimMat);
+    b4.position.set(bayLocalX, 0.02, -5.6);
+    g.add(b1, b2, b3, b4);
+
+    // 4 canopy pillars + roof
+    const pillarGeo = new THREE.CylinderGeometry(0.14, 0.16, 4.1, 8);
+    disposables.push(pillarGeo);
+    for (const [px, pz] of [
+      [-1.5, -3.6],
+      [-1.5, 3.6],
+      [2.2, -3.6],
+      [2.2, 3.6],
+    ]) {
+      const p = new THREE.Mesh(pillarGeo, whiteMat);
+      p.position.set(px, 2.05, pz);
+      g.add(p);
+    }
+
+    const canopy = new THREE.Mesh(new THREE.BoxGeometry(5.6, 0.42, 10.2), canopyMat);
+    canopy.position.set(0.35, 4.15, 0);
+    canopy.castShadow = true;
+    g.add(canopy);
+    const trim = new THREE.Mesh(new THREE.BoxGeometry(5.74, 0.14, 10.34), trimMat);
+    trim.position.set(0.35, 3.92, 0);
+    g.add(trim);
+
+    // Two vintage diesel fuel dispenser cabinets
+    for (const dz of [-1.7, 1.7]) {
+      const base = new THREE.Mesh(new THREE.BoxGeometry(0.85, 0.2, 1.05), whiteMat);
+      base.position.set(0.25, 0.22, dz);
+      const body = new THREE.Mesh(new THREE.BoxGeometry(0.62, 1.55, 0.72), pumpRedMat);
+      body.position.set(0.25, 1.08, dz);
+      const meter = new THREE.Mesh(new THREE.BoxGeometry(0.66, 0.46, 0.56), whiteMat);
+      meter.position.set(0.25, 1.48, dz);
+      g.add(base, body, meter);
+    }
+
+    // Bangla fuel station signboard
+    const signTex = createSignTexture(
+      zone.labelBn,
+      'ডিজেল ও অকটেন • এখানে থামুন',
+      '#1a5738',
+      '#fff4ce',
+      '#f2c14e',
+      this.maxAnisotropy
+    );
+    disposables.push(signTex);
+    const signMat = new THREE.MeshStandardMaterial({
+      map: signTex,
+      roughness: 0.52,
+      emissive: '#f5df9c',
+      emissiveMap: signTex,
+      emissiveIntensity: 0,
+    });
+    disposables.push(signMat);
+    signMats.push(signMat);
+
+    const sign = new THREE.Mesh(new THREE.BoxGeometry(0.14, 1.25, 6.2), signMat);
+    sign.position.set(-2.55, 4.35, 0);
+    g.add(sign);
+
+    // Warm canopy night bulbs
+    for (const bz of [-2.0, 2.0]) {
+      const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.12, 8, 8), this.lanternBulbMat);
+      bulb.position.set(-0.6, 3.72, bz);
+      g.add(bulb);
+      const glow = new THREE.Sprite(this.lanternGlowMat);
+      glow.position.set(-0.6, 3.72, bz);
+      glow.scale.set(4.5, 4.5, 1);
+      glow.visible = false;
+      g.add(glow);
+      lanterns.push({ pos: new THREE.Vector3(zone.buildingX - 0.6, y + 3.72, zone.z + bz), glow });
+    }
 
     return g;
   }

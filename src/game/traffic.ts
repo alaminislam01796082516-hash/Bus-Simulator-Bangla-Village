@@ -50,6 +50,11 @@ export interface TrafficVehicle {
   blinkerDir: -1 | 0 | 1; // -1 = -X (right side facing +Z), +1 = +X (left side facing +Z)
   blinkerTimer: number;
   dipFactor: number; // 1 = normal beam, ~0.42 = dipped, ~1.55 = brief polite flash
+  // Launch physics for dramatic bicycle/van fly-off impacts
+  launched: boolean;
+  launchVel: THREE.Vector3;
+  launchAngVel: THREE.Vector3;
+  launchTimer: number;
 }
 
 const BUS_LIVERIES = ['#2e5282', '#7a2f2e', '#b57b24', '#26615a', '#964c2d'];
@@ -179,6 +184,52 @@ export class TrafficManager {
       const v = this.vehicles[i];
       if (v.hitCooldown > 0) v.hitCooldown = Math.max(0, v.hitCooldown - stepDt);
       if (v.collisionYieldTimer > 0) v.collisionYieldTimer = Math.max(0, v.collisionYieldTimer - stepDt);
+
+      // Handle airborne / tumbling bicycle & van launch physics
+      if (v.launched) {
+        v.launchTimer += stepDt;
+        v.launchVel.y -= 17.5 * stepDt;
+        v.pos.addScaledVector(v.launchVel, stepDt);
+        const groundY = groundHeightAt(v.pos.x, v.pos.z);
+        if (v.pos.y < groundY) {
+          v.pos.y = groundY;
+          if (v.launchVel.y < -2.2) {
+            v.launchVel.y = -v.launchVel.y * 0.34;
+          } else {
+            v.launchVel.y = 0;
+          }
+          v.launchVel.x *= 0.72;
+          v.launchVel.z *= 0.72;
+          v.launchAngVel.multiplyScalar(0.75);
+        }
+        v.group.position.copy(v.pos);
+        v.group.rotation.x += v.launchAngVel.x * stepDt;
+        v.group.rotation.y += v.launchAngVel.y * stepDt;
+        v.group.rotation.z += v.launchAngVel.z * stepDt;
+
+        // Recycle upright back into traffic after flying off
+        if (v.launchTimer >= 2.8) {
+          v.launched = false;
+          v.launchTimer = 0;
+          v.launchVel.set(0, 0, 0);
+          v.launchAngVel.set(0, 0, 0);
+          v.group.rotation.set(0, 0, 0);
+          const newZ = playerPos.z + 240 + Math.random() * 140;
+          const newX = roadCenterX(newZ) + v.baseLaneOffset;
+          v.pos.set(newX, groundHeightAt(newX, newZ), newZ);
+          v.laneOffset = v.baseLaneOffset;
+          v.targetLane = v.baseLaneOffset;
+          v.speed = v.baseSpeed;
+          v.aiState = 'cruise';
+          v.waitTimer = 0;
+          v.overtaking = false;
+          v.braking = false;
+          v.collisionYieldTimer = 0;
+          v.group.position.copy(v.pos);
+          v.group.rotation.y = roadHeadingAt(newZ) + (v.dir === -1 ? Math.PI : 0);
+        }
+        continue;
+      }
 
       // Recycle vehicle smoothly if too far behind or ahead of player
       const dzFromPlayer = v.pos.z - playerPos.z;
@@ -1216,7 +1267,25 @@ export class TrafficManager {
       blinkerDir: 0,
       blinkerTimer: 0,
       dipFactor: 1.0,
+      launched: false,
+      launchVel: new THREE.Vector3(),
+      launchAngVel: new THREE.Vector3(),
+      launchTimer: 0,
     };
+  }
+
+  /** Launch a lightweight bicycle or van off the road with comedic tumble impulse. */
+  public launchVehicle(v: TrafficVehicle, impulse: THREE.Vector3, spin: THREE.Vector3) {
+    v.launched = true;
+    v.launchTimer = 0;
+    v.hitCooldown = 2.6;
+    v.speed = 0;
+    v.aiState = 'cruise';
+    v.overtaking = false;
+    v.braking = false;
+    v.blinkerDir = 0;
+    v.launchVel.copy(impulse);
+    v.launchAngVel.copy(spin);
   }
 
   public dispose() {
