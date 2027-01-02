@@ -61,6 +61,13 @@ const INITIAL_HUD: HudSnapshot = {
   refueling: false,
   nextGarageDistMeters: null,
   nextFuelDistMeters: null,
+  gearLabel: 'N',
+  gearShifting: false,
+  inMud: false,
+  mudDepth: 0,
+  muddiness: 0,
+  washing: false,
+  helperState: 'inside',
 };
 
 function formatDist(meters: number): string {
@@ -204,11 +211,13 @@ export default function App() {
           ? 'border-[#5aa4d4] bg-[rgba(16,32,46,0.9)]'
           : hud.caption?.tone === 'fuel'
             ? 'border-[#d99d36] bg-[rgba(40,30,14,0.9)]'
-            : hud.caption?.tone === 'urge2' || hud.caption?.tone === 'bump'
-              ? 'border-[#d49635] bg-[rgba(38,28,16,0.86)]'
-              : hud.caption?.tone === 'helper'
-                ? 'border-[#4a8f63] bg-[rgba(18,34,24,0.84)]'
-                : 'border-[#c4ab7e]/45 bg-[rgba(20,24,18,0.84)]';
+            : hud.caption?.tone === 'mud'
+              ? 'border-[#c4814b] bg-[rgba(40,26,16,0.92)]'
+              : hud.caption?.tone === 'urge2' || hud.caption?.tone === 'bump'
+                ? 'border-[#d49635] bg-[rgba(38,28,16,0.86)]'
+                : hud.caption?.tone === 'helper'
+                  ? 'border-[#4a8f63] bg-[rgba(18,34,24,0.84)]'
+                  : 'border-[#c4ab7e]/45 bg-[rgba(20,24,18,0.84)]';
 
   // Hide Controls uses strictly opacity-0 + pointer-events-auto (NEVER display:none or visibility:hidden)
   const hudFadeClass = hideControls ? 'opacity-0' : 'opacity-100';
@@ -396,7 +405,25 @@ export default function App() {
                     {hud.speedKmh} <span className="text-[10px] font-normal text-[#c8bfaa]">কিমি/ঘ</span>
                   </span>
                   <span className="text-white/25">·</span>
-                  <span className="font-mono-num font-semibold text-[#f0c26b]">{hud.gear}</span>
+                  <span
+                    className={`font-mono-num font-semibold transition-colors ${
+                      hud.gearShifting ? 'text-[#ffd97d] scale-110' : 'text-[#f0c26b]'
+                    }`}
+                  >
+                    G:{hud.gearLabel}
+                  </span>
+                  {hud.inMud && (
+                    <>
+                      <span className="text-white/25">·</span>
+                      <span className="text-[#e6a46c] font-semibold whitespace-nowrap">কাদা!</span>
+                    </>
+                  )}
+                  {hud.helperState !== 'inside' && (
+                    <>
+                      <span className="text-white/25">·</span>
+                      <span className="text-[#88d4a2] whitespace-nowrap">হেলপার বাইরে</span>
+                    </>
+                  )}
                   <span className="text-white/25">·</span>
                   <span className="font-mono-num whitespace-nowrap">
                     যাত্রী {hud.passengerCount}/{MAX_PASSENGERS}
@@ -428,6 +455,12 @@ export default function App() {
                     <span className="flex items-center gap-1 font-mono-num text-[#e6c98e] whitespace-nowrap shrink-0">
                       <Package className="w-3 h-3" />
                       {hud.sackCount} বস্তা · {hud.cargoWeightKg} কেজি
+                    </span>
+                  )}
+
+                  {(hud.muddiness > 4 || hud.washing) && (
+                    <span className="font-mono-num text-[#cfa681] whitespace-nowrap shrink-0">
+                      {hud.washing ? `বাস ধোয়া হচ্ছে… ${hud.muddiness}%` : `কাদা ${hud.muddiness}%`}
                     </span>
                   )}
                 </div>
@@ -614,9 +647,9 @@ export default function App() {
             </div>
           </div>
 
-          {/* Fixed Bottom-Right Cluster: Reverse Toggle + Brake/Reverse & Gas Pedals (always visible on Desktop & Mobile!) */}
+          {/* Fixed Bottom-Right Cluster: Reverse Toggle + Brake/Reverse & Gas Pedals */}
           <div
-            className={`fixed z-30 pointer-events-auto flex items-end gap-[clamp(6px,1.2vw,12px)] transition-opacity duration-200 ${hudFadeClass}`}
+            className={`fixed z-30 pointer-events-auto flex flex-col items-end gap-2 transition-opacity duration-200 ${hudFadeClass}`}
             style={{
               bottom: 'max(16px, env(safe-area-inset-bottom, 0px))',
               right: 'max(12px, env(safe-area-inset-right, 0px))',
@@ -624,6 +657,7 @@ export default function App() {
               opacity: hideControls ? 0 : 1,
             }}
           >
+            <div className="flex items-end gap-[clamp(6px,1.2vw,12px)]">
             <button
               type="button"
               onPointerDown={(e) => {
@@ -677,6 +711,7 @@ export default function App() {
               <div className="w-[54%] h-1 bg-white/35 mb-2 rounded-full pointer-events-none" />
               <span className="pointer-events-none leading-none">গ্যাস</span>
             </button>
+            </div>
           </div>
         </div>
       )}
