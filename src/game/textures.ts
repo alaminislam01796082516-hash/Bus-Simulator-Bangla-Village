@@ -635,10 +635,10 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
     kr.fillStyle = tg;
     kr.fillRect(tx - 38, 0, 76, 1024);
 
-    // Subtle organic tire tread ripples inside rut
+    // Subtle organic tire tread ripples inside rut (strictly matte, no white glare)
     krB.fillStyle = 'rgba(34,34,34,0.58)';
     krB.fillRect(tx - 28, 0, 56, 1024);
-    krR.fillStyle = 'rgba(148,148,148,0.5)';
+    krR.fillStyle = 'rgba(218,218,218,0.68)';
     krR.fillRect(tx - 28, 0, 56, 1024);
     for (let y = 0; y < 1024; y += 16) {
       if (rndKr() > 0.3) {
@@ -648,25 +648,25 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
     }
   }
 
-  // Layer D: Damp / muddy patches with lower glossy roughness
+  // Layer D: Damp / muddy patches kept strictly matte dark brown (roughness >= 0.78)
   for (let i = 0; i < 14; i++) {
     const x = 190 + rndKr() * 644;
     const y = rndKr() * 1024;
     const rx = 28 + rndKr() * 52;
     const ry = 20 + rndKr() * 44;
     const mg = kr.createRadialGradient(x, y, 4, x, y, Math.max(rx, ry));
-    mg.addColorStop(0, 'rgba(68, 46, 28, 0.72)');
-    mg.addColorStop(0.6, 'rgba(86, 60, 36, 0.44)');
-    mg.addColorStop(1, 'rgba(86, 60, 36, 0)');
+    mg.addColorStop(0, 'rgba(46, 31, 20, 0.84)');
+    mg.addColorStop(0.6, 'rgba(58, 38, 24, 0.56)');
+    mg.addColorStop(1, 'rgba(58, 38, 24, 0)');
     kr.fillStyle = mg;
     kr.beginPath();
     kr.ellipse(x, y, rx, ry, rndKr() * Math.PI, 0, Math.PI * 2);
     kr.fill();
 
-    // Damp glossy sheen in roughness map (darker = smoother/wetter)
+    // Matte damp roughness (kept >= 200/255 ≈ 0.78 to eliminate sky/sun white glare)
     const mr = krR.createRadialGradient(x, y, 2, x, y, Math.max(rx, ry) * 0.85);
-    mr.addColorStop(0, 'rgba(88, 88, 88, 0.85)');
-    mr.addColorStop(1, 'rgba(220, 220, 220, 0)');
+    mr.addColorStop(0, 'rgba(206, 206, 206, 0.92)');
+    mr.addColorStop(1, 'rgba(235, 235, 235, 0)');
     krR.fillStyle = mr;
     krR.fillRect(x - rx, y - ry, rx * 2, ry * 2);
   }

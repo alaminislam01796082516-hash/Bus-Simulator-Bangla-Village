@@ -129,7 +129,7 @@ export const HELPER_CALL_LINES: string[] = [
   'ওস্তাদ, সামনে খালি, টান দেন!',
 ];
 
-export type CaptionTone = 'normal' | 'bump' | 'urge1' | 'urge2' | 'urge3' | 'helper' | 'taunt' | 'fault' | 'repair' | 'fuel';
+export type CaptionTone = 'normal' | 'bump' | 'urge1' | 'urge2' | 'urge3' | 'helper' | 'taunt' | 'fault' | 'repair' | 'fuel' | 'mud';
 
 export interface ActiveCaption {
   id: number;
@@ -177,6 +177,14 @@ export interface HudSnapshot {
   refueling: boolean;
   nextGarageDistMeters: number | null;
   nextFuelDistMeters: number | null;
+  // Road hazards, 5-speed gear shifting & helper loop
+  gearLabel: 'N' | 'R' | '1' | '2' | '3' | '4' | '5';
+  gearShifting: boolean;
+  inMud: boolean;
+  mudDepth: number; // 0..1
+  muddiness: number; // 0..100 persistent bus body splatter level
+  washing: boolean;
+  helperState: 'inside' | 'stepping_down' | 'calling' | 'stepping_up';
 }
 
 export interface ControlInput {

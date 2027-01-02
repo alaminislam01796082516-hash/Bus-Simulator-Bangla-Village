@@ -55,6 +55,11 @@ export interface TrafficVehicle {
   launchVel: THREE.Vector3;
   launchAngVel: THREE.Vector3;
   launchTimer: number;
+  // Spring-damped rock/recoil for heavy vehicle impacts (buses, coaches, microbuses)
+  recoilPitch: number;
+  recoilVelPitch: number;
+  recoilRoll: number;
+  recoilVelRoll: number;
 }
 
 const BUS_LIVERIES = ['#2e5282', '#7a2f2e', '#b57b24', '#26615a', '#964c2d'];
@@ -132,6 +137,12 @@ export class TrafficManager {
 
     roster.forEach((kind, idx) => {
       const v = this.buildVehicle(kind, idx);
+      if (kind === 'bus' || kind === 'microbus') {
+        v.group.frustumCulled = false;
+        v.group.traverse((obj) => {
+          obj.frustumCulled = false;
+        });
+      }
       this.vehicles.push(v);
       this.scene.add(v.group);
     });
@@ -161,6 +172,10 @@ export class TrafficManager {
       v.waitTimer = 0;
       v.targetLane = baseLane;
       v.collisionYieldTimer = 0;
+      v.recoilPitch = 0;
+      v.recoilVelPitch = 0;
+      v.recoilRoll = 0;
+      v.recoilVelRoll = 0;
       const x = roadCenterX(spreadZ) + baseLane;
       v.pos.set(x, groundHeightAt(x, spreadZ), spreadZ);
       v.heading = roadHeadingAt(spreadZ) + (dir === -1 ? Math.PI : 0);
@@ -182,11 +197,50 @@ export class TrafficManager {
 
     for (let i = 0; i < this.vehicles.length; i++) {
       const v = this.vehicles[i];
+      const isHeavy = v.kind === 'bus' || v.kind === 'microbus';
       if (v.hitCooldown > 0) v.hitCooldown = Math.max(0, v.hitCooldown - stepDt);
       if (v.collisionYieldTimer > 0) v.collisionYieldTimer = Math.max(0, v.collisionYieldTimer - stepDt);
 
-      // Handle airborne / tumbling bicycle & van launch physics
-      if (v.launched) {
+      // Strict safety guard: heavy vehicles must never stay hidden or launch off-screen
+      if (isHeavy) {
+        v.launched = false;
+        v.launchTimer = 0;
+        v.group.visible = true;
+      }
+
+      // Recover immediately if any coordinate/physics field ever became non-finite
+      if (
+        !Number.isFinite(v.pos.x) ||
+        !Number.isFinite(v.pos.y) ||
+        !Number.isFinite(v.pos.z) ||
+        !Number.isFinite(v.heading) ||
+        !Number.isFinite(v.speed) ||
+        !Number.isFinite(v.laneOffset) ||
+        !Number.isFinite(v.targetLane) ||
+        !Number.isFinite(v.recoilPitch) ||
+        !Number.isFinite(v.recoilVelPitch) ||
+        !Number.isFinite(v.recoilRoll) ||
+        !Number.isFinite(v.recoilVelRoll)
+      ) {
+        const safeZ = Number.isFinite(playerPos.z) ? playerPos.z + 65 + (i % 5) * 18 : 65;
+        const safeX = roadCenterX(safeZ) + v.baseLaneOffset;
+        v.pos.set(safeX, groundHeightAt(safeX, safeZ), safeZ);
+        v.laneOffset = v.baseLaneOffset;
+        v.targetLane = v.baseLaneOffset;
+        v.speed = v.baseSpeed;
+        v.heading = roadHeadingAt(safeZ) + (v.dir === -1 ? Math.PI : 0);
+        v.recoilPitch = 0;
+        v.recoilVelPitch = 0;
+        v.recoilRoll = 0;
+        v.recoilVelRoll = 0;
+        v.launched = false;
+        v.group.visible = true;
+        v.group.position.copy(v.pos);
+        v.group.rotation.set(0, v.heading, 0);
+      }
+
+      // Handle airborne / tumbling bicycle & van launch physics (light vehicles only)
+      if (v.launched && !isHeavy) {
         v.launchTimer += stepDt;
         v.launchVel.y -= 17.5 * stepDt;
         v.pos.addScaledVector(v.launchVel, stepDt);
@@ -231,9 +285,9 @@ export class TrafficManager {
         continue;
       }
 
-      // Recycle vehicle smoothly if too far behind or ahead of player
+      // Recycle vehicle smoothly if too far behind or ahead of player (never yank a heavy vehicle mid-collision!)
       const dzFromPlayer = v.pos.z - playerPos.z;
-      if (dzFromPlayer < -115) {
+      if (v.collisionYieldTimer <= 0 && dzFromPlayer < -115) {
         const newZ = playerPos.z + 240 + Math.random() * 180;
         const newX = roadCenterX(newZ) + v.baseLaneOffset;
         v.pos.set(newX, groundHeightAt(newX, newZ), newZ);
@@ -245,7 +299,12 @@ export class TrafficManager {
         v.overtaking = false;
         v.braking = false;
         v.collisionYieldTimer = 0;
-      } else if (dzFromPlayer > 440) {
+        v.recoilPitch = 0;
+        v.recoilVelPitch = 0;
+        v.recoilRoll = 0;
+        v.recoilVelRoll = 0;
+        v.group.visible = true;
+      } else if (v.collisionYieldTimer <= 0 && dzFromPlayer > 440) {
         const newZ = playerPos.z - 55 - Math.random() * 45;
         const newX = roadCenterX(newZ) + v.baseLaneOffset;
         v.pos.set(newX, groundHeightAt(newX, newZ), newZ);
@@ -257,6 +316,11 @@ export class TrafficManager {
         v.overtaking = false;
         v.braking = false;
         v.collisionYieldTimer = 0;
+        v.recoilPitch = 0;
+        v.recoilVelPitch = 0;
+        v.recoilRoll = 0;
+        v.recoilVelRoll = 0;
+        v.group.visible = true;
       }
 
       const maxLat = Math.max(0.5, ROAD_HALF_WIDTH - v.halfW - 0.14);
@@ -526,9 +590,40 @@ export class TrafficManager {
       const hDiff = Math.atan2(Math.sin(desiredHeading - v.heading), Math.cos(desiredHeading - v.heading));
       v.heading += hDiff * (1 - Math.exp(-6.0 * stepDt));
 
-      v.pos.set(nextX, groundHeightAt(nextX, nextZ), nextZ);
+      // Spring-damped impact rock/recoil on heavy vehicle suspension (strictly clamped & finite)
+      const recoilPForce = -v.recoilPitch * 28 - v.recoilVelPitch * 5.2;
+      v.recoilVelPitch = THREE.MathUtils.clamp(
+        Number.isFinite(v.recoilVelPitch + recoilPForce * stepDt) ? v.recoilVelPitch + recoilPForce * stepDt : 0,
+        -2.2,
+        2.2
+      );
+      v.recoilPitch = THREE.MathUtils.clamp(
+        Number.isFinite(v.recoilPitch + v.recoilVelPitch * stepDt) ? v.recoilPitch + v.recoilVelPitch * stepDt : 0,
+        -0.14,
+        0.14
+      );
+
+      const recoilRForce = -v.recoilRoll * 26 - v.recoilVelRoll * 4.8;
+      v.recoilVelRoll = THREE.MathUtils.clamp(
+        Number.isFinite(v.recoilVelRoll + recoilRForce * stepDt) ? v.recoilVelRoll + recoilRForce * stepDt : 0,
+        -2.6,
+        2.6
+      );
+      v.recoilRoll = THREE.MathUtils.clamp(
+        Number.isFinite(v.recoilRoll + v.recoilVelRoll * stepDt) ? v.recoilRoll + v.recoilVelRoll * stepDt : 0,
+        -0.16,
+        0.16
+      );
+
+      const safeNextX = Number.isFinite(nextX) ? nextX : v.pos.x;
+      const safeNextZ = Number.isFinite(nextZ) ? nextZ : v.pos.z;
+      const safeNextY = groundHeightAt(safeNextX, safeNextZ);
+      const safeHeading = Number.isFinite(v.heading) ? v.heading : roadHeadingAt(safeNextZ) + (v.dir === -1 ? Math.PI : 0);
+
+      v.pos.set(safeNextX, Number.isFinite(safeNextY) ? safeNextY : 0, safeNextZ);
       v.group.position.copy(v.pos);
-      v.group.rotation.y = v.heading;
+      v.group.rotation.set(v.recoilPitch, safeHeading, v.recoilRoll);
+      v.group.visible = true;
 
       // Spin wheels
       const spinStep = (v.speed / 0.42) * stepDt;
@@ -1271,11 +1366,28 @@ export class TrafficManager {
       launchVel: new THREE.Vector3(),
       launchAngVel: new THREE.Vector3(),
       launchTimer: 0,
+      recoilPitch: 0,
+      recoilVelPitch: 0,
+      recoilRoll: 0,
+      recoilVelRoll: 0,
     };
   }
 
   /** Launch a lightweight bicycle or van off the road with comedic tumble impulse. */
   public launchVehicle(v: TrafficVehicle, impulse: THREE.Vector3, spin: THREE.Vector3) {
+    // Hard guard: never launch heavy vehicles (bus / coach / microbus)
+    if (v.kind === 'bus' || v.kind === 'microbus') {
+      const sideSign = impulse.x >= 0 ? 1 : -1;
+      const fwdSign = impulse.z >= 0 ? 1 : -1;
+      this.applyHeavyRecoil(v, sideSign, fwdSign, 0.65, sideSign * 0.25);
+      return;
+    }
+    if (
+      !Number.isFinite(impulse.x) || !Number.isFinite(impulse.y) || !Number.isFinite(impulse.z) ||
+      !Number.isFinite(spin.x) || !Number.isFinite(spin.y) || !Number.isFinite(spin.z)
+    ) {
+      return;
+    }
     v.launched = true;
     v.launchTimer = 0;
     v.hitCooldown = 2.6;
@@ -1284,8 +1396,60 @@ export class TrafficManager {
     v.overtaking = false;
     v.braking = false;
     v.blinkerDir = 0;
-    v.launchVel.copy(impulse);
-    v.launchAngVel.copy(spin);
+    v.launchVel.set(
+      THREE.MathUtils.clamp(impulse.x, -26, 26),
+      THREE.MathUtils.clamp(impulse.y, 0, 14),
+      THREE.MathUtils.clamp(impulse.z, -28, 28)
+    );
+    v.launchAngVel.set(
+      THREE.MathUtils.clamp(spin.x, -12, 12),
+      THREE.MathUtils.clamp(spin.y, -12, 12),
+      THREE.MathUtils.clamp(spin.z, -12, 12)
+    );
+  }
+
+  /** Apply a light-to-moderate weighted rock/recoil impulse to a heavy vehicle (bus/coach/microbus) without launching or hiding it. */
+  public applyHeavyRecoil(
+    v: TrafficVehicle,
+    sideSign: number,
+    fwdSign: number,
+    intensity: number,
+    lateralShift = 0
+  ) {
+    const safeSide = Number.isFinite(sideSign) && sideSign !== 0 ? Math.sign(sideSign) : 1;
+    const safeFwd = Number.isFinite(fwdSign) && fwdSign !== 0 ? Math.sign(fwdSign) : 1;
+    const safeIntensity = Number.isFinite(intensity) ? intensity : 0.45;
+    const safeShift = Number.isFinite(lateralShift) ? THREE.MathUtils.clamp(lateralShift, -0.85, 0.85) : 0;
+
+    const k = THREE.MathUtils.clamp(safeIntensity, 0.2, 1.0);
+    // Heavy buses resist recoil more than smaller microbuses
+    const weightScale = v.kind === 'bus' ? 0.65 : 0.92;
+    v.launched = false;
+    v.launchTimer = 0;
+    v.group.visible = true;
+    v.recoilVelRoll = THREE.MathUtils.clamp(
+      v.recoilVelRoll + safeSide * (0.48 + k * 0.62) * weightScale,
+      -2.6,
+      2.6
+    );
+    v.recoilVelPitch = THREE.MathUtils.clamp(
+      v.recoilVelPitch + safeFwd * (0.24 + k * 0.44) * weightScale,
+      -1.8,
+      1.8
+    );
+    v.collisionYieldTimer = Math.max(v.collisionYieldTimer, 0.55 + k * 0.35);
+    v.hitCooldown = Math.max(v.hitCooldown, 0.6);
+
+    if (Math.abs(safeShift) > 0.01) {
+      const maxLat = Math.max(0.5, ROAD_HALF_WIDTH - v.halfW - 0.14);
+      const curLane = Number.isFinite(v.laneOffset) ? v.laneOffset : v.baseLaneOffset;
+      const nextLane = THREE.MathUtils.clamp(curLane + safeShift * weightScale, -maxLat, maxLat);
+      v.laneOffset = nextLane;
+      v.targetLane = nextLane;
+    }
+    // Gentle speed dip/nudge — preserves cruising weight instead of halting dead
+    const curSpeed = Number.isFinite(v.speed) ? v.speed : v.baseSpeed;
+    v.speed = THREE.MathUtils.clamp(Math.max(0.8, curSpeed * (1 - 0.22 * k * weightScale)), 0.5, 24);
   }
 
   public dispose() {

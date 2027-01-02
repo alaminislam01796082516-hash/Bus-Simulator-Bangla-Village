@@ -45,6 +45,8 @@ import {
   getServiceZoneForChunk,
   pickRandomTaunt,
 } from './villageSimulation';
+import { classifyPothole, sampleMudAt } from './roadHazards';
+import { GearLabel, GearShiftController, HelperLoopController } from './driverAndHelper';
 
 interface PassengerEntity {
   id: number;
@@ -107,6 +109,15 @@ interface SparkParticle {
   vel: THREE.Vector3;
   age: number;
   maxAge: number;
+  active: boolean;
+}
+
+interface MudSprayParticle {
+  sprite: THREE.Sprite;
+  vel: THREE.Vector3;
+  age: number;
+  maxAge: number;
+  baseScale: number;
   active: boolean;
 }
 
@@ -260,6 +271,27 @@ export class GramBanglaBusEngine {
   private wrenchTickTimer = 0;
   private fuelGlugTimer = 0;
   private engineSmokeTimer = 0;
+
+  // Road hazards (mud slip/spray/splatter), 5-speed gear shifter & helper boarding/alighting loop
+  private gearCtrl = new GearShiftController();
+  private helperLoop = new HelperLoopController();
+  private mudPool: MudSprayParticle[] = [];
+  private mudSpawnAccum = 0;
+  private inMud = false;
+  private mudYawDrift = 0;
+  private mudCaptionCooldown = 0;
+  private mudDepth = 0;
+  private mudSlipIntensity = 0;
+  private mudFuelFactor = 1.0;
+  private gearLabel: GearLabel = 'N';
+  private gearShifting = false;
+  private helperBlocksDeparture = false;
+  private helperClosedWarningCooldown = 0;
+  private helperInsideLocal = new THREE.Vector3(0.84, 1.02, 3.4);
+  private helperWorldPos = new THREE.Vector3();
+  private helperIsWorldParented = false;
+  private cargoSwayRoll = 0;
+  private cargoSwayPitch = 0;
   private animTime = 0;
   private disposed = false;
 
@@ -529,6 +561,33 @@ export class GramBanglaBusEngine {
     this.detachedWheelProp.visible = false;
     this.scene.add(this.detachedWheelProp);
 
+    // Pool dark wet mud-spray droplets flung outward from spinning wheels inside mud patches
+    for (let i = 0; i < 36; i++) {
+      const mat = new THREE.SpriteMaterial({
+        map: this.textures.dustPuffMap,
+        color: '#2d1e12',
+        fog: false,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        blending: THREE.NormalBlending,
+      });
+      const sprite = new THREE.Sprite(mat);
+      sprite.visible = false;
+      this.scene.add(sprite);
+      this.mudPool.push({
+        sprite,
+        vel: new THREE.Vector3(),
+        age: 0,
+        maxAge: 0.65,
+        baseScale: 0.34,
+        active: false,
+      });
+    }
+
+    // Store helper's authentic cabin standing position beside the doorway landing
+    this.helperInsideLocal.copy(this.bus.helper.group.position);
+
     // Initialize bus at Dhaka stand with initial passengers waiting & a few already seated
     this.resetJourney(0, 'title');
 
@@ -572,7 +631,7 @@ export class GramBanglaBusEngine {
   public togglePause() {
     if (this.phase === 'playing') {
       this.phase = 'paused';
-      this.audio.setHorn(false);
+      this.audio.duckForPause();
       this.emitSnapshot();
     } else if (this.phase === 'paused') {
       this.phase = 'playing';
@@ -629,6 +688,10 @@ export class GramBanglaBusEngine {
 
   public toggleDoor() {
     if (this.phase !== 'playing') return;
+    if (this.doorOpen && this.helperBlocksDeparture) {
+      this.showCaption('হেলপার', 'ওস্তাদ, আমি বাইরে আছি! যাত্রী তুলে উঠে দরজা লাগাই!', 'helper', 3.0);
+      return;
+    }
     this.audio.unlock();
     this.doorOpen = !this.doorOpen;
     this.audio.playDoorToggle(this.doorOpen);
@@ -713,6 +776,26 @@ export class GramBanglaBusEngine {
     this.wrenchTickTimer = 0;
     this.fuelGlugTimer = 0;
     this.engineSmokeTimer = 0;
+    this.gearCtrl.reset();
+    this.helperLoop.reset();
+    this.inMud = false;
+    this.mudYawDrift = 0;
+    this.mudCaptionCooldown = 0;
+    this.mudDepth = 0;
+    this.mudSlipIntensity = 0;
+    this.mudFuelFactor = 1.0;
+    this.gearLabel = 'N';
+    this.gearShifting = false;
+    this.helperBlocksDeparture = false;
+    this.helperClosedWarningCooldown = 0;
+    this.cargoSwayRoll = 0;
+    this.cargoSwayPitch = 0;
+    this.returnHelperInsideBus();
+    for (const m of this.mudPool) {
+      m.active = false;
+      m.sprite.visible = false;
+    }
+    this.bus.setMudSplatter(0);
     const targetWheel = this.bus.wheelMeshes[PUNCTURE_WHEEL_INDEX];
     if (targetWheel) {
       targetWheel.visible = true;
@@ -1082,8 +1165,10 @@ export class GramBanglaBusEngine {
       }
     } else if (this.phase === 'title') {
       // Gentle living idle engine on title screen (no heavy black exhaust at idle)
-      this.audio.updateEngine(0, 0, false, dt);
+      this.audio.updateEngine(0, 0, false, dt, 0, 0);
       this.updateParticles(dt * 0.6);
+    } else if (this.phase === 'paused') {
+      this.audio.duckForPause();
     }
 
     // Spawn upcoming stop passengers as bus approaches within 320m
@@ -1093,17 +1178,9 @@ export class GramBanglaBusEngine {
       }
     }
 
-    // Animated helper leaning out of doorway when stopped or bobbing gently when moving
+    // Animated helper boarding & alighting loop (steps down at stops -> calls queue -> steps back inside -> closes door)
     const absKmh = Math.abs(this.busSpeed * 3.6);
-    if (absKmh < 3 && this.doorOpen) {
-      this.bus.helper.body.rotation.z = Math.sin(this.animTime * 2.2) * 0.08 - 0.14;
-      this.bus.helper.rightArmPivot.rotation.set(-0.9 + Math.sin(this.animTime * 4) * 0.28, 0, -0.35);
-      this.bus.helper.leftArmPivot.rotation.set(-0.8, 0, 0.2);
-    } else {
-      this.bus.helper.body.rotation.z = THREE.MathUtils.damp(this.bus.helper.body.rotation.z, 0, 5, dt);
-      this.bus.helper.leftArmPivot.rotation.set(-0.85, 0, 0.15);
-      this.bus.helper.rightArmPivot.rotation.set(-0.4, 0, -0.2);
-    }
+    this.updateHelperLoop(dt, absKmh);
     this.updateFaceExpressions(dt, absKmh);
 
     // Update streaming rural world & actors (+ tea-stall/bus-stand warm lanterns at night)
@@ -1137,7 +1214,14 @@ export class GramBanglaBusEngine {
 
     const rawThrottle = Math.max(keyGas, this.externalInput.throttle);
     const hasFuel = this.village.fuel > 0;
-    const throttle = hasFuel ? rawThrottle : 0;
+    // Gently hold departure while helper is still outside guiding passengers
+    const helperBlocking = this.helperBlocksDeparture && this.phase === 'playing';
+    if (helperBlocking && rawThrottle > 0.1 && this.helperClosedWarningCooldown <= 0) {
+      this.helperClosedWarningCooldown = 3.2;
+      this.showCaption('হেলপার', 'ওস্তাদ, একটু দাঁড়ান! আমি বাইরে আছি, উঠে নেই!', 'helper', 2.8);
+    }
+    this.helperClosedWarningCooldown = Math.max(0, this.helperClosedWarningCooldown - dt);
+    const throttle = hasFuel && !helperBlocking ? rawThrottle : 0;
     const brake = Math.max(keyBrake, this.externalInput.brake);
     const rawSteer = keySteerL + keySteerR !== 0 ? keySteerL + keySteerR : this.externalInput.steer;
 
@@ -1158,10 +1242,10 @@ export class GramBanglaBusEngine {
     const steerTarget = THREE.MathUtils.clamp(rawSteer + puncturePull, -1, 1);
     this.steerAngle = THREE.MathUtils.damp(this.steerAngle, steerTarget, rawSteer !== 0 ? 6.5 : 4.2, dt);
 
-    // Fuel consumption & pump refill (cargo cloth sacks slightly increase consumption!)
+    // Fuel consumption & pump refill (cargo sacks + bogged mud wheel-spin increase consumption!)
     const curKmh = Math.abs(this.busSpeed * 3.6);
     const atPumpStopped = this.village.inFuelZone && curKmh < 3.5;
-    const fuelRes = this.village.stepFuel(dt, throttle, curKmh, atPumpStopped);
+    const fuelRes = this.village.stepFuel(dt, throttle, curKmh, atPumpStopped, this.mudFuelFactor);
     if (fuelRes.emptyJustNow) {
       this.showCaption('সতর্কতা', 'জ্বালানি শেষ! পাম্পে যান।', 'fuel', 6.0);
     } else if (fuelRes.lowJustNow) {
@@ -1287,9 +1371,16 @@ export class GramBanglaBusEngine {
     const sampleWheel = (wxLocal: number, wzLocal: number) => {
       const wx = this.busPos.x + leftX * wxLocal + fwdX * wzLocal;
       const wz = this.busPos.z + leftZ * wxLocal + fwdZ * wzLocal;
+      const ph = potholeAt(wx, wz);
+      const mud = sampleMudAt(wx, wz);
       return {
         y: groundHeightAt(wx, wz),
-        rough: potholeAt(wx, wz).roughness,
+        rough: ph.roughness,
+        depth: ph.depth,
+        variant: ph.variant ?? classifyPothole(ph.depth, ph.roughness),
+        mud,
+        wx,
+        wz,
       };
     };
 
@@ -1298,12 +1389,66 @@ export class GramBanglaBusEngine {
     const rl = sampleWheel(1.12, -2.75);
     const rr = sampleWheel(-1.12, -2.75);
 
+    // Mud patch traction loss, bogging/stuck state, gear-rocking momentum & outward mud spray!
+    const mudWheels = [fl, fr, rl, rr];
+    const maxMudIntensity = Math.max(
+      fl.mud.intensity,
+      fr.mud.intensity,
+      rl.mud.intensity,
+      rr.mud.intensity
+    );
+    const maxMudSlip = Math.max(
+      fl.mud.slipperiness,
+      fr.mud.slipperiness,
+      rl.mud.slipperiness,
+      rr.mud.slipperiness
+    );
+    this.inMud = maxMudIntensity > 0.06;
+    this.mudCaptionCooldown = Math.max(0, this.mudCaptionCooldown - dt);
+
     const avgY = (fl.y + fr.y + rl.y + rr.y) * 0.25;
     const targetPitch = Math.atan2(((rl.y + rr.y) - (fl.y + fr.y)) * 0.5, 5.8);
     const targetRoll = Math.atan2(((fr.y + rr.y) - (fl.y + rl.y)) * 0.5, 2.24);
 
-    // Braking dive, acceleration squat & cornering body sway!
+    // Braking dive, acceleration squat & cornering body sway (smooth mud slip, NO stuck lock!)
     const speedKmh = Math.abs(this.busSpeed * 3.6);
+    const targetMudDepth = this.inMud ? THREE.MathUtils.clamp(maxMudIntensity, 0, 1) : 0;
+    this.mudDepth += (targetMudDepth - this.mudDepth) * Math.min(1, dt * 6.5);
+    this.mudSlipIntensity = this.inMud
+      ? Math.min(1, (speedKmh / 28) * this.mudDepth * (0.7 + maxMudSlip * 0.6))
+      : 0;
+    this.mudFuelFactor = this.inMud ? 1 + this.mudDepth * 0.16 : 1.0;
+
+    if (this.inMud && speedKmh > 3.5) {
+      // Slight yaw drift & gentle traction drag inside wet mud patches without ever trapping the bus
+      const targetYaw = Math.sin(this.animTime * 4.8 + this.busPos.z * 0.2) * maxMudSlip * 0.24;
+      this.mudYawDrift = THREE.MathUtils.damp(this.mudYawDrift, targetYaw, 4.5, dt);
+      this.busHeading += this.mudYawDrift * Math.min(1, speedKmh / 24) * dt;
+      this.busSpeed *= Math.max(0.88, 1 - maxMudIntensity * 0.24 * dt);
+
+      // Spray wet mud droplets outward from each spinning wheel touching mud
+      this.mudSpawnAccum += dt * (speedKmh / 4.2) * (0.8 + maxMudIntensity * 1.4);
+      while (this.mudSpawnAccum >= 1) {
+        this.mudSpawnAccum -= 1;
+        for (const w of mudWheels) {
+          if (w.mud.inMud) {
+            this.spawnMudSprayAtWheel(w.wx, w.y + 0.14, w.wz, w.wx === fl.wx || w.wx === rl.wx ? 1 : -1, speedKmh);
+          }
+        }
+      }
+      this.village.addMuddiness(dt * (speedKmh / 14) * (0.9 + maxMudIntensity * 1.8));
+      this.bus.setMudSplatter(this.village.muddiness, Math.min(1, speedKmh / 35) * maxMudIntensity);
+      if (speedKmh > 8) {
+        this.audio.playMudSplash(Math.min(1, this.mudDepth * 0.9), Math.min(1.2, speedKmh / 28));
+      }
+      if (this.mudCaptionCooldown <= 0 && speedKmh > 12) {
+        this.mudCaptionCooldown = 9.0;
+        this.showCaption('হেলপার', 'ওস্তাদ, কাদায় চাকা স্লিপ করতেছে! আস্তে টানেন!', 'bump', 3.2);
+      }
+    } else {
+      this.mudYawDrift = THREE.MathUtils.damp(this.mudYawDrift, 0, 7.0, dt);
+    }
+
     const dynPitch = accel * -0.0085;
     const dynRoll = this.steerAngle * Math.min(1, speedKmh / 35) * -0.075;
 
@@ -1311,33 +1456,42 @@ export class GramBanglaBusEngine {
     const k = 42.0;
     const damp = 6.2;
     const maxRough = Math.max(fl.rough, fr.rough, rl.rough, rr.rough);
-    const bumpImpulse = maxRough * Math.min(1, speedKmh / 24);
+    const worstWheel = mudWheels.reduce((a, b) => (b.rough > a.rough ? b : a));
+    const variantMult =
+      worstWheel.variant === 'deep' ? 1.38 : worstWheel.variant === 'wide' ? 1.08 : 0.72;
+    const bumpImpulse = maxRough * variantMult * Math.min(1, speedKmh / 24);
 
     this.busPos.y = THREE.MathUtils.damp(this.busPos.y, avgY, 18, dt);
 
     const heaveForce = (avgY - this.busPos.y) * k - this.suspVelY * damp;
     this.suspVelY += heaveForce * dt;
-    this.suspY = THREE.MathUtils.clamp(this.suspY + this.suspVelY * dt, -0.22, 0.22);
+    this.suspY = THREE.MathUtils.clamp(this.suspY + this.suspVelY * dt, -0.26, 0.26);
 
     const pitchForce = (targetPitch + dynPitch - this.suspPitch) * 28 - this.suspVelPitch * 5.2;
     this.suspVelPitch += pitchForce * dt;
-    this.suspPitch = THREE.MathUtils.clamp(this.suspPitch + this.suspVelPitch * dt, -0.14, 0.14);
+    this.suspPitch = THREE.MathUtils.clamp(this.suspPitch + this.suspVelPitch * dt, -0.16, 0.16);
 
     const rollForce = (targetRoll + dynRoll - this.suspRoll) * 24 - this.suspVelRoll * 4.8;
     this.suspVelRoll += rollForce * dt;
-    this.suspRoll = THREE.MathUtils.clamp(this.suspRoll + this.suspVelRoll * dt, -0.14, 0.14);
+    this.suspRoll = THREE.MathUtils.clamp(this.suspRoll + this.suspVelRoll * dt, -0.16, 0.16);
 
-    // Trigger pothole jolt, sound, camera shake & passenger Bengali reaction ("আস্তে চালাও!")
+    // Trigger pothole jolt scaled by shallow/deep/wide variant + sound, bounce, shake & passenger reaction
     this.bumpCaptionCooldown = Math.max(0, this.bumpCaptionCooldown - dt);
-    if (bumpImpulse > 0.34 && this.bumpCaptionCooldown <= 0) {
-      this.bumpCaptionCooldown = 7.5 + Math.random() * 5.5;
-      this.suspVelY -= 0.95 * bumpImpulse;
-      this.suspVelRoll += (Math.random() - 0.5) * 0.65 * bumpImpulse;
-      this.camShake = Math.min(1, this.camShake + bumpImpulse * 0.85);
-      this.audio.playSuspensionThud(bumpImpulse);
-      this.shockExprTimer = Math.max(this.shockExprTimer, 2.4);
-      if (bumpImpulse > 0.72) {
-        this.hitstopTimer = 0.032; // brief tactile jolt
+    if (bumpImpulse > 0.3 && this.bumpCaptionCooldown <= 0) {
+      this.bumpCaptionCooldown = 6.5 + Math.random() * 5.0;
+      this.suspVelY -= 1.05 * bumpImpulse;
+      this.suspVelPitch += (Math.random() - 0.5) * 0.42 * bumpImpulse;
+      this.suspVelRoll += (Math.random() - 0.5) * 0.75 * bumpImpulse;
+      this.camShake = Math.min(1, this.camShake + bumpImpulse * 0.9);
+      this.audio.playSuspensionThud(Math.min(1, bumpImpulse));
+      this.shockExprTimer = Math.max(this.shockExprTimer, worstWheel.variant === 'deep' ? 2.8 : 2.1);
+      if (worstWheel.variant === 'deep' || this.inMud) {
+        this.spawnMudSprayAtWheel(worstWheel.wx, worstWheel.y + 0.14, worstWheel.wz, worstWheel.wx === fl.wx || worstWheel.wx === rl.wx ? 1 : -1, Math.max(20, speedKmh));
+        this.village.addMuddiness(worstWheel.variant === 'deep' ? 4.2 : 2.2);
+        this.bus.setMudSplatter(this.village.muddiness, 0.8);
+      }
+      if (bumpImpulse > 0.78) {
+        this.hitstopTimer = 0.032; // brief tactile jolt on deep potholes
       }
       const seatedCount = this.passengers.filter((p) => p.state === 'seated').length;
       if (seatedCount > 0 && speedKmh > 18) {
@@ -1347,19 +1501,26 @@ export class GramBanglaBusEngine {
     }
     this.camShake = THREE.MathUtils.damp(this.camShake, 0, 5.5, dt);
 
-    // Wheel spin & dashboard needles
+    // Wheel spin, 5-speed manual gear-shift animation (driver left hand!), & dashboard needles
+    const gearRes = this.gearCtrl.update(dt, speedKmh, this.reverseGear);
+    this.gearLabel = gearRes.gearLabel;
+    this.gearShifting = gearRes.shifting;
+    if (gearRes.shiftedJustNow && this.phase === 'playing' && gearRes.gearNumber >= 1) {
+      this.audio.playGearShiftClick(gearRes.upshift);
+    }
+
     this.wheelSpinAngle += (this.busSpeed / 0.52) * dt;
     for (const wm of this.bus.wheelMeshes) {
       wm.rotation.x = this.wheelSpinAngle;
     }
-    this.bus.setSteeringVisual(this.steerAngle);
+    this.bus.setSteeringVisual(this.steerAngle, gearRes.shiftBlend, gearRes.leverTiltX);
     this.bus.speedNeedle.rotation.z = 1.8 - Math.min(1, speedKmh / 95) * 3.6;
     this.bus.rpmNeedle.rotation.z = 1.6 - Math.min(1, throttle * 0.7 + (speedKmh % 22) / 30) * 3.2;
 
-    // Audio engine update
+    // Audio engine update (includes wet tire mud-squelch bed scaled by speed/depth/slip)
     const hornKey = this.keysHeld.has('KeyF') || this.keysHeld.has('KeyG');
     this.audio.setHorn(hornKey || this.externalInput.horn);
-    this.audio.updateEngine(speedKmh, throttle, true, dt);
+    this.audio.updateEngine(speedKmh, throttle, true, dt, this.mudDepth, this.mudSlipIntensity);
 
     // Kick up dust puffs behind rear wheels (boosted on ruts, potholes & dusty shoulders)
     if (speedKmh > 6) {
@@ -2120,6 +2281,16 @@ export class GramBanglaBusEngine {
     const prevStage = this.village.repairStage;
     const res = this.village.stepRepair(dt, garageZone, stopped);
 
+    // Wash persistent mud splatter off bus body while stopped inside mechanic garage bay
+    const washRes = this.village.stepWash(dt, garageZone !== null && stopped);
+    if (this.village.washing || washRes.cleanedJustNow) {
+      this.bus.setMudSplatter(washRes.muddiness, 0);
+      if (washRes.cleanedJustNow) {
+        this.audio.playBellChime();
+        this.showCaption('রহিম মিস্ত্রি', 'রহিম মিস্ত্রি বাস ধুয়ে পরিষ্কার করে দিয়েছেন!', 'repair', 4.2);
+      }
+    }
+
     if (res.stageChanged) {
       if (res.completedNow) {
         this.audio.playBellChime();
@@ -2351,35 +2522,56 @@ export class GramBanglaBusEngine {
           continue;
         }
 
-        // Separate along minimum penetration axis (heavy bus pushes lighter vehicle more)
+        // Separate along minimum penetration axis with strict finite guards & clamped push (heavy vehicles never vanish!)
+        const isHeavyTarget = v.kind === 'bus' || v.kind === 'microbus';
+        if (isHeavyTarget) {
+          v.launched = false;
+          v.group.visible = true;
+        }
+        const safeOx = Number.isFinite(ox) ? THREE.MathUtils.clamp(ox, 0, 2.2) : 0;
+        const safeOz = Number.isFinite(oz) ? THREE.MathUtils.clamp(oz, 0, 2.2) : 0;
         const lighterShare = v.kind === 'bus' ? 0.5 : v.kind === 'microbus' ? 0.65 : 0.82;
         const busShare = 1 - lighterShare;
-        if (ox < oz) {
+        if (safeOx < safeOz) {
           const sign = lx >= 0 ? 1 : -1;
-          const pushX = leftX * sign * ox;
-          const pushZ = leftZ * sign * ox;
-          this.busPos.x -= pushX * busShare;
-          this.busPos.z -= pushZ * busShare;
-          v.pos.x += pushX * lighterShare;
-          v.pos.z += pushZ * lighterShare;
-          this.suspVelRoll -= sign * 0.35;
+          const pushX = leftX * sign * safeOx;
+          const pushZ = leftZ * sign * safeOx;
+          if (Number.isFinite(pushX) && Number.isFinite(pushZ)) {
+            this.busPos.x -= pushX * busShare;
+            this.busPos.z -= pushZ * busShare;
+            v.pos.x += pushX * lighterShare;
+            v.pos.z += pushZ * lighterShare;
+          }
+          this.suspVelRoll = THREE.MathUtils.clamp(this.suspVelRoll - sign * 0.35, -2.5, 2.5);
         } else {
           const sign = lz >= 0 ? 1 : -1;
-          const pushX = fwdX * sign * oz;
-          const pushZ = fwdZ * sign * oz;
-          this.busPos.x -= pushX * busShare;
-          this.busPos.z -= pushZ * busShare;
-          v.pos.x += pushX * lighterShare;
-          v.pos.z += pushZ * lighterShare;
-          this.suspVelPitch += sign * 0.28;
+          const pushX = fwdX * sign * safeOz;
+          const pushZ = fwdZ * sign * safeOz;
+          if (Number.isFinite(pushX) && Number.isFinite(pushZ)) {
+            this.busPos.x -= pushX * busShare;
+            this.busPos.z -= pushZ * busShare;
+            v.pos.x += pushX * lighterShare;
+            v.pos.z += pushZ * lighterShare;
+          }
+          this.suspVelPitch = THREE.MathUtils.clamp(this.suspVelPitch + sign * 0.28, -2.2, 2.2);
         }
-        v.pos.y = groundHeightAt(v.pos.x, v.pos.z);
         const maxLat = Math.max(0.5, ROAD_HALF_WIDTH - v.halfW - 0.14);
-        const syncedLane = THREE.MathUtils.clamp(v.pos.x - roadCenterX(v.pos.z), -maxLat, maxLat);
+        const safeVz = Number.isFinite(v.pos.z) ? v.pos.z : this.busPos.z;
+        const rcx = roadCenterX(safeVz);
+        const syncedLane = THREE.MathUtils.clamp(
+          Number.isFinite(v.pos.x) ? v.pos.x - rcx : v.baseLaneOffset,
+          -maxLat,
+          maxLat
+        );
+        v.pos.z = safeVz;
+        v.pos.x = rcx + syncedLane;
+        const vy = groundHeightAt(v.pos.x, v.pos.z);
+        v.pos.y = Number.isFinite(vy) ? vy : 0;
         v.laneOffset = syncedLane;
         v.targetLane = syncedLane;
         v.collisionYieldTimer = 0.65;
         v.group.position.copy(v.pos);
+        if (isHeavyTarget) v.group.visible = true;
 
         if (v.hitCooldown <= 0) {
           // Skip rear-collision bounce, sparks, audio & reactions if vehicle is queued behind stopped bus
@@ -2395,27 +2587,48 @@ export class GramBanglaBusEngine {
             continue;
           }
 
-          const relSpeed = Math.abs(this.busSpeed - v.speed * v.dir * Math.cos(relAng));
-          const severity = THREE.MathUtils.clamp(relSpeed / 14, 0.25, 1.0);
-          v.hitCooldown = 0.75;
-          v.speed *= 0.25;
+          const rawRelSpeed = Math.abs(this.busSpeed - v.speed * v.dir * Math.cos(relAng));
+          const relSpeed = Number.isFinite(rawRelSpeed) ? rawRelSpeed : 6;
+          const severity = THREE.MathUtils.clamp(relSpeed / 16, 0.2, 0.95);
+          const isGlancing = safeOx < safeOz;
+          const sideSign = lx >= 0 ? 1 : -1;
+          const fwdSign = lz >= 0 ? 1 : -1;
 
-          // Rebound & slow player bus
-          const impactSign = this.busSpeed >= 0 ? -1 : 1;
-          this.busSpeed = Math.abs(this.busSpeed) > 2.2
-            ? this.busSpeed * 0.35 + impactSign * (1.2 + severity * 1.4)
-            : impactSign * 0.8;
-          this.camShake = Math.min(1, this.camShake + 0.45 + severity * 0.55);
-          if (severity > 0.55) {
-            this.hitstopTimer = 0.035;
+          // Heavy vehicle (bus / coach / microbus): weighted rock/recoil, NO dead stop or disappearing!
+          const lateralNudge = isGlancing ? sideSign * (0.28 + severity * 0.42) : sideSign * 0.14;
+          this.traffic.applyHeavyRecoil(v, sideSign, fwdSign, severity, lateralNudge);
+
+          // Controlled speed reduction on player bus (preserves forward momentum smoothly)
+          const retention = isGlancing
+            ? (v.kind === 'bus' ? 0.84 : 0.9) - severity * 0.1
+            : (v.kind === 'bus' ? 0.68 : 0.78) - severity * 0.14;
+          if (Math.abs(this.busSpeed) > 1.8) {
+            this.busSpeed *= THREE.MathUtils.clamp(retention, 0.48, 0.92);
+          } else {
+            this.busSpeed *= 0.65;
           }
-          this.audio.playCollisionImpact(severity);
-          this.spawnImpactEffects(contactX, contactY, contactZ, severity);
-          this.shockExprTimer = Math.max(this.shockExprTimer, 2.8);
-          this.satisfaction = Math.max(10, this.satisfaction - Math.round(3 + severity * 5));
+          if (!Number.isFinite(this.busSpeed)) this.busSpeed = 0;
+
+          // Suspension recoil & camera shake scaled by impact severity
+          this.suspVelRoll = THREE.MathUtils.clamp(this.suspVelRoll - sideSign * (0.28 + severity * 0.46), -2.5, 2.5);
+          this.suspVelPitch = THREE.MathUtils.clamp(
+            this.suspVelPitch + (isGlancing ? -0.14 : -0.36 * fwdSign) * (0.4 + severity * 0.7),
+            -2.2,
+            2.2
+          );
+          this.cargoSwayRoll = THREE.MathUtils.clamp(this.cargoSwayRoll - sideSign * 0.045 * severity, -0.25, 0.25);
+          this.cargoSwayPitch = THREE.MathUtils.clamp(this.cargoSwayPitch + 0.032 * severity, -0.2, 0.2);
+          this.camShake = Math.min(1, this.camShake + 0.22 + severity * 0.36);
+          if (severity > 0.72) {
+            this.hitstopTimer = 0.024;
+          }
+          this.audio.playCollisionImpact(severity * 0.82);
+          this.spawnImpactEffects(contactX, contactY, contactZ, severity * 0.85);
+          this.shockExprTimer = Math.max(this.shockExprTimer, 2.2);
+          this.satisfaction = Math.max(10, this.satisfaction - Math.round(2 + severity * 4));
 
           if (this.collisionCaptionCooldown <= 0) {
-            this.collisionCaptionCooldown = 2.2;
+            this.collisionCaptionCooldown = 2.4;
             this.showCaption('যাত্রী', pickRandom(COLLISION_LINES), 'bump', 3.4);
           }
         }
@@ -2617,6 +2830,217 @@ export class GramBanglaBusEngine {
       s.mesh.rotation.y += dt * 11;
       (s.mesh.material as THREE.MeshBasicMaterial).opacity = 1 - t;
     }
+
+    for (const m of this.mudPool) {
+      if (!m.active) continue;
+      m.age += dt;
+      if (m.age >= m.maxAge) {
+        m.active = false;
+        m.sprite.visible = false;
+        continue;
+      }
+      const t = m.age / m.maxAge;
+      m.vel.y -= 11.5 * dt;
+      m.sprite.position.addScaledVector(m.vel, dt);
+      const scale = m.baseScale * (1 + t * 1.45);
+      m.sprite.scale.set(scale, scale, 1);
+      (m.sprite.material as THREE.SpriteMaterial).opacity = (1 - t) * 0.85;
+    }
+  }
+
+  private spawnMudSprayAtWheel(wx: number, wy: number, wz: number, sideSign: number, speedKmh: number) {
+    const m = this.mudPool.find((d) => !d.active);
+    if (!m) return;
+    const fwdX = Math.sin(this.busHeading);
+    const fwdZ = Math.cos(this.busHeading);
+    const leftX = Math.cos(this.busHeading);
+    const leftZ = -Math.sin(this.busHeading);
+
+    const speedRatio = THREE.MathUtils.clamp(speedKmh / 45, 0.35, 1.25);
+    m.active = true;
+    m.age = 0;
+    m.maxAge = 0.42 + Math.random() * 0.28;
+    m.baseScale = 0.22 + Math.random() * 0.18;
+    m.sprite.visible = true;
+    m.sprite.position.set(
+      wx + (Math.random() - 0.5) * 0.2,
+      wy,
+      wz + (Math.random() - 0.5) * 0.2
+    );
+    const outward = (1.6 + Math.random() * 2.2) * sideSign;
+    const back = (1.8 + Math.random() * 2.6) * speedRatio;
+    m.vel.set(
+      leftX * outward - fwdX * back,
+      2.6 + Math.random() * 2.4 * speedRatio,
+      leftZ * outward - fwdZ * back
+    );
+  }
+
+  private returnHelperInsideBus() {
+    const h = this.bus.helper;
+    if (this.helperIsWorldParented) {
+      h.group.parent?.remove(h.group);
+      this.bus.chassisGroup.add(h.group);
+      this.helperIsWorldParented = false;
+    }
+    h.group.position.copy(this.helperInsideLocal);
+    h.group.rotation.set(0, Math.PI * 0.42, 0);
+    h.poseStand();
+  }
+
+  private updateHelperLoop(dt: number, absKmh: number) {
+    const h = this.bus.helper;
+    const stopped = absKmh < 3.5;
+    const { index: stopIdx, dist: stopDist } = this.getNearestStopIndex();
+    const atStop = stopDist < 34 && stopIdx < ROUTE_STOPS.length - 1;
+    // Helper steps down whenever ANY passenger is waiting to be picked up (formal stop OR roadside hail)
+    const hasPickupWaiting = this.passengers.some((p) => {
+      if (p.state !== 'waiting') return false;
+      if (atStop && p.originStopId === stopIdx) return true;
+      const dx = p.char.group.position.x - this.busPos.x;
+      const dz = p.char.group.position.z - this.busPos.z;
+      return dx * dx + dz * dz < 30 * 30;
+    });
+    const hasActiveBoarding = this.passengers.some(
+      (p) => p.state === 'walkingToDoor' || p.state === 'enteringThreshold'
+    );
+    const playerWantsGo =
+      this.keysHeld.has('KeyW') ||
+      this.keysHeld.has('ArrowUp') ||
+      this.externalInput.throttle > 0.1;
+
+    const loop = this.helperLoop.update(
+      dt,
+      this.phase === 'playing' && hasPickupWaiting,
+      this.doorOpen,
+      this.doorRatio,
+      stopped,
+      this.phase === 'playing' && hasActiveBoarding,
+      playerWantsGo
+    );
+    this.helperBlocksDeparture = loop.blocksDeparture;
+
+    if (loop.shouldCloseDoor && this.doorOpen) {
+      this.doorOpen = false;
+      this.audio.playDoorToggle(false);
+      this.showCaption('হেলপার', 'ওস্তাদ, সবাই উঠে গেছে! দরজা লাগাইলাম, টান দেন!', 'helper', 3.4);
+    }
+    if (loop.shouldCallOut) {
+      this.helperUrgentTimer = 3.6;
+      this.showCaption('হেলপার', pickRandom(HELPER_CALL_LINES), 'helper', 3.6);
+    }
+
+    const insideAnchor = this.bus.doorInsideAnchorLocal;
+    const stepAnchor = this.bus.doorStepLocal;
+    const outerAnchor = this.bus.doorOuterAnchorLocal;
+    const fwdX = Math.sin(this.busHeading);
+    const fwdZ = Math.cos(this.busHeading);
+    const leftX = Math.cos(this.busHeading);
+    const leftZ = -Math.sin(this.busHeading);
+
+    // Roadside helper calling position strictly beside the open door queue
+    const callWorldX = this.busPos.x + leftX * 2.55 + fwdX * 4.55;
+    const callWorldZ = this.busPos.z + leftZ * 2.55 + fwdZ * 4.55;
+    const callWorldY = propGroundHeightAt(callWorldX, callWorldZ);
+
+    const doorOuterWorld = _v1.copy(outerAnchor);
+    this.bus.chassisGroup.localToWorld(doorOuterWorld);
+    doorOuterWorld.y = propGroundHeightAt(doorOuterWorld.x, doorOuterWorld.z);
+
+    if (loop.state === 'inside') {
+      if (this.helperIsWorldParented) this.returnHelperInsideBus();
+      if (absKmh < 3 && this.doorOpen) {
+        h.body.rotation.z = Math.sin(this.animTime * 2.2) * 0.08 - 0.14;
+        h.rightArmPivot.rotation.set(-0.9 + Math.sin(this.animTime * 4) * 0.28, 0, -0.35);
+        h.leftArmPivot.rotation.set(-0.8, 0, 0.2);
+      } else {
+        h.body.rotation.z = THREE.MathUtils.damp(h.body.rotation.z, 0, 5, dt);
+        h.leftArmPivot.rotation.set(-0.85, 0, 0.15);
+        h.rightArmPivot.rotation.set(-0.4, 0, -0.2);
+      }
+      return;
+    }
+
+    const t = loop.localProgress;
+    if (loop.state === 'stepping_down') {
+      if (t < 0.6) {
+        if (this.helperIsWorldParented) this.returnHelperInsideBus();
+        const u = t / 0.6;
+        if (u < 0.5) {
+          h.group.position.lerpVectors(insideAnchor, stepAnchor, u / 0.5);
+        } else {
+          h.group.position.lerpVectors(stepAnchor, outerAnchor, (u - 0.5) / 0.5);
+        }
+        h.group.rotation.y = Math.PI / 2;
+        h.poseWalk(this.animTime * 7.2, 0.78);
+      } else {
+        if (!this.helperIsWorldParented) {
+          h.group.parent?.remove(h.group);
+          this.scene.add(h.group);
+          this.helperIsWorldParented = true;
+        }
+        const u = (t - 0.6) / 0.4;
+        this.helperWorldPos.set(
+          THREE.MathUtils.lerp(doorOuterWorld.x, callWorldX, u),
+          propGroundHeightAt(
+            THREE.MathUtils.lerp(doorOuterWorld.x, callWorldX, u),
+            THREE.MathUtils.lerp(doorOuterWorld.z, callWorldZ, u)
+          ),
+          THREE.MathUtils.lerp(doorOuterWorld.z, callWorldZ, u)
+        );
+        h.group.position.copy(this.helperWorldPos);
+        h.group.rotation.y = Math.atan2(callWorldX - doorOuterWorld.x, callWorldZ - doorOuterWorld.z);
+        h.poseWalk(this.animTime * 7.5, 0.85);
+      }
+    } else if (loop.state === 'calling') {
+      if (!this.helperIsWorldParented) {
+        h.group.parent?.remove(h.group);
+        this.scene.add(h.group);
+        this.helperIsWorldParented = true;
+      }
+      this.helperWorldPos.set(callWorldX, callWorldY, callWorldZ);
+      h.group.position.copy(this.helperWorldPos);
+      // Face waiting roadside passengers & wave eagerly!
+      h.group.rotation.y = this.busHeading + Math.PI * 0.68;
+      h.poseStand();
+      h.body.rotation.z = Math.sin(this.animTime * 2.5) * 0.06;
+      h.rightArmPivot.rotation.set(-2.35 + Math.sin(this.animTime * 6.5) * 0.45, 0, -0.32);
+      h.leftArmPivot.rotation.set(-0.65, 0, 0.25);
+    } else if (loop.state === 'stepping_up') {
+      if (t < 0.4) {
+        if (!this.helperIsWorldParented) {
+          h.group.parent?.remove(h.group);
+          this.scene.add(h.group);
+          this.helperIsWorldParented = true;
+        }
+        const u = t / 0.4;
+        this.helperWorldPos.set(
+          THREE.MathUtils.lerp(callWorldX, doorOuterWorld.x, u),
+          propGroundHeightAt(
+            THREE.MathUtils.lerp(callWorldX, doorOuterWorld.x, u),
+            THREE.MathUtils.lerp(callWorldZ, doorOuterWorld.z, u)
+          ),
+          THREE.MathUtils.lerp(callWorldZ, doorOuterWorld.z, u)
+        );
+        h.group.position.copy(this.helperWorldPos);
+        h.group.rotation.y = Math.atan2(doorOuterWorld.x - callWorldX, doorOuterWorld.z - callWorldZ);
+        h.poseWalk(this.animTime * 7.8, 0.85);
+      } else {
+        if (this.helperIsWorldParented) {
+          h.group.parent?.remove(h.group);
+          this.bus.chassisGroup.add(h.group);
+          this.helperIsWorldParented = false;
+        }
+        const u = (t - 0.4) / 0.6;
+        if (u < 0.5) {
+          h.group.position.lerpVectors(outerAnchor, stepAnchor, u / 0.5);
+        } else {
+          h.group.position.lerpVectors(stepAnchor, insideAnchor, (u - 0.5) / 0.5);
+        }
+        h.group.rotation.y = -Math.PI / 2;
+        h.poseWalk(this.animTime * 7.4, 0.78);
+      }
+    }
   }
 
   private syncBusTransform() {
@@ -2624,6 +3048,18 @@ export class GramBanglaBusEngine {
     this.bus.root.rotation.set(0, this.busHeading, 0);
     this.bus.chassisGroup.position.y = this.suspY;
     this.bus.chassisGroup.rotation.set(this.suspPitch, 0, this.suspRoll);
+
+    // Subtle inertia sway on tied roof cargo from turning, bumps, and braking
+    const targetCargoRoll = this.suspRoll * 0.75 - this.steerAngle * Math.min(1, Math.abs(this.busSpeed) / 14) * 0.04;
+    const targetCargoPitch = this.suspPitch * 0.65;
+    this.cargoSwayRoll = THREE.MathUtils.lerp(this.cargoSwayRoll, targetCargoRoll, 0.14);
+    this.cargoSwayPitch = THREE.MathUtils.lerp(this.cargoSwayPitch, targetCargoPitch, 0.14);
+    this.bus.setRoofCargo(
+      this.village.cargoWeightKg,
+      this.village.sackCount,
+      this.cargoSwayRoll,
+      this.cargoSwayPitch
+    );
   }
 
   private updateCamera(dt: number) {
@@ -2731,6 +3167,11 @@ export class GramBanglaBusEngine {
       caption: this.caption,
       elapsedSeconds: Math.floor(this.elapsedSeconds),
       ...this.village.buildSnapshot(this.busPos.z),
+      gearLabel: this.gearLabel,
+      gearShifting: this.gearShifting,
+      inMud: this.inMud,
+      mudDepth: this.mudDepth,
+      helperState: this.helperLoop.state,
     });
   }
 
@@ -2759,7 +3200,9 @@ export class GramBanglaBusEngine {
     if (e.code === 'Digit2' || e.code === 'Numpad2') this.setCameraMode('orbit');
     if (e.code === 'KeyE') this.toggleDoor();
     if (e.code === 'KeyC') this.cycleCamera();
-    if (e.code === 'KeyR' && this.phase === 'playing') this.toggleReverse();
+    if (e.code === 'KeyR' && this.phase === 'playing') {
+      this.toggleReverse();
+    }
     if (e.code === 'KeyM') this.toggleMute();
     if (e.code === 'KeyN') this.toggleNightMode();
     if (e.code === 'KeyL') this.toggleHeadlights();
@@ -2868,9 +3311,16 @@ export class GramBanglaBusEngine {
     this.moonMesh.geometry.dispose();
     (this.moonMesh.material as THREE.Material).dispose();
     (this.moonHalo.material as THREE.Material).dispose();
+    if (this.mudPool.length > 0) {
+      for (const m of this.mudPool) {
+        (m.sprite.material as THREE.Material).dispose();
+      }
+      this.mudPool = [];
+    }
     this.sackGeo.dispose();
     this.sackMat.dispose();
     this.clothBundleMat.dispose();
+    this.bus.disposeMudSplatter();
     this.world.dispose();
     this.audio.dispose();
     this.textures.dispose();

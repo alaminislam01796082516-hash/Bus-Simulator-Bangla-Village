@@ -16,6 +16,7 @@ import {
 } from './worldMath';
 import { ArticulatedCharacter, createCharacter } from './characters';
 import { ServiceZone, getServiceZoneForChunk } from './villageSimulation';
+import { getMudPatchesForChunk } from './roadHazards';
 
 export interface AnimatedActor {
   char: ArticulatedCharacter;
@@ -68,6 +69,8 @@ export class RuralWorldManager {
   private madrasaGreenMat: THREE.MeshStandardMaterial;
   private darkWoodMat: THREE.MeshStandardMaterial;
   private puddleMat: THREE.MeshStandardMaterial;
+  private mudPatchMat: THREE.MeshStandardMaterial;
+  private potholeDarkMat: THREE.MeshStandardMaterial;
 
   // Shared foliage colors & geometries
   private leafMats: THREE.MeshStandardMaterial[];
@@ -91,7 +94,8 @@ export class RuralWorldManager {
       bumpScale: 0.14,
       roughnessMap: textures.kachaRoadRough,
       roughness: 0.96,
-      metalness: 0.02,
+      metalness: 0.0,
+      envMapIntensity: 0.0,
       vertexColors: true,
     });
 
@@ -138,11 +142,52 @@ export class RuralWorldManager {
     this.madrasaGreenMat = new THREE.MeshStandardMaterial({ color: '#2b6f50', roughness: 0.82 });
     this.darkWoodMat = new THREE.MeshStandardMaterial({ color: '#5c3f28', roughness: 0.92 });
     this.puddleMat = new THREE.MeshStandardMaterial({
-      color: '#6b5c48',
-      roughness: 0.18,
-      metalness: 0.25,
+      color: '#342215',
+      roughness: 0.78,
+      metalness: 0.0,
+      envMapIntensity: 0.0,
+      emissive: '#000000',
+      emissiveIntensity: 0.0,
+      fog: false,
       transparent: true,
-      opacity: 0.68,
+      opacity: 0.9,
+      depthWrite: false,
+      blending: THREE.NormalBlending,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+    this.mudPatchMat = new THREE.MeshStandardMaterial({
+      color: '#2e1f14',
+      roughness: 0.88,
+      metalness: 0.0,
+      envMapIntensity: 0.0,
+      emissive: '#000000',
+      emissiveIntensity: 0.0,
+      fog: false,
+      transparent: true,
+      opacity: 0.94,
+      depthWrite: false,
+      blending: THREE.NormalBlending,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+    this.potholeDarkMat = new THREE.MeshStandardMaterial({
+      color: '#2b1d12',
+      roughness: 0.92,
+      metalness: 0.0,
+      envMapIntensity: 0.0,
+      emissive: '#000000',
+      emissiveIntensity: 0.0,
+      fog: false,
+      transparent: true,
+      opacity: 0.82,
+      depthWrite: false,
+      blending: THREE.NormalBlending,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
     });
 
     this.leafMats = [
@@ -471,18 +516,48 @@ export class RuralWorldManager {
       group.add(hillMesh);
     }
 
-    // 4. OCCASIONAL MUDDY POTHOLE PUDDLE DECALS
-    for (let p = 0; p < 3; p++) {
+    // 4. VARIED POTHOLE DECALS (shallow, deep, wide) & DETERMINISTIC MUD PATCHES (গর্ত ও কাদা)
+    for (let p = 0; p < 4; p++) {
       const pr = hash1D(chunkIdx * 23.3 + p * 5.9);
-      if (pr > 0.48 && chunkIdx >= 0) {
+      if (pr > 0.4 && chunkIdx >= 0) {
         const pz = zStart + pr * CHUNK_LEN;
         const px = roadCenterX(pz) + (hash1D(chunkIdx + p * 19.1) - 0.5) * 6.5;
-        const py = groundHeightAt(px, pz) + 0.04;
-        const pud = new THREE.Mesh(new THREE.CircleGeometry(0.65 + pr * 0.75, 10), this.puddleMat);
-        pud.rotation.x = -Math.PI / 2;
-        pud.position.set(px, py, pz);
-        group.add(pud);
+        const py = groundHeightAt(px, pz) + 0.035;
+        const isWide = p === 1;
+        const isDeep = p === 2;
+        const geo = new THREE.CircleGeometry(isWide ? 1.55 + pr * 0.65 : isDeep ? 0.92 + pr * 0.35 : 0.72 + pr * 0.32, 12);
+        disposables.push(geo);
+        const hole = new THREE.Mesh(geo, isDeep ? this.puddleMat : this.potholeDarkMat);
+        hole.rotation.x = -Math.PI / 2;
+        hole.position.set(px, py, pz);
+        hole.receiveShadow = true;
+        if (isWide) hole.scale.set(1.3, 0.85, 1);
+        group.add(hole);
       }
+    }
+
+    const mudPatches = getMudPatchesForChunk(chunkIdx);
+    for (const mp of mudPatches) {
+      const mudGeo = new THREE.CircleGeometry(1.0, 14);
+      disposables.push(mudGeo);
+      const mudMesh = new THREE.Mesh(mudGeo, this.mudPatchMat);
+      mudMesh.rotation.x = -Math.PI / 2;
+      mudMesh.rotation.z = mp.rotY;
+      mudMesh.scale.set(mp.rx, mp.rz, 1);
+      mudMesh.position.set(mp.x, groundHeightAt(mp.x, mp.z) + 0.042, mp.z);
+      mudMesh.receiveShadow = true;
+      group.add(mudMesh);
+
+      // Darker matte inner wet-mud rut core for clear brown readability from any angle/distance
+      const coreGeo = new THREE.CircleGeometry(0.68, 10);
+      disposables.push(coreGeo);
+      const core = new THREE.Mesh(coreGeo, this.puddleMat);
+      core.rotation.x = -Math.PI / 2;
+      core.rotation.z = mp.rotY;
+      core.scale.set(mp.rx * 0.82, mp.rz * 0.76, 1);
+      core.position.set(mp.x, groundHeightAt(mp.x, mp.z) + 0.052, mp.z);
+      core.receiveShadow = true;
+      group.add(core);
     }
 
     // 5. DETAILED MULTI-PART TREES ALONG BOTH SIDES (banyan/mango/jackfruit clusters)
@@ -1450,6 +1525,8 @@ export class RuralWorldManager {
     this.madrasaGreenMat.dispose();
     this.darkWoodMat.dispose();
     this.puddleMat.dispose();
+    this.mudPatchMat.dispose();
+    this.potholeDarkMat.dispose();
     this.lanternBulbMat.dispose();
     this.lanternGlowMat.dispose();
     this.lanternCordMat.dispose();

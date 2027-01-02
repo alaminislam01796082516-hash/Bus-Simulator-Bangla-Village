@@ -11,12 +11,15 @@ export class BusAudioEngine {
   private engineGain: GainNode | null = null;
   private engineFilter: BiquadFilterNode | null = null;
   private gravelGain: GainNode | null = null;
+  private mudGain: GainNode | null = null;
+  private mudFilter: BiquadFilterNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
   private muted = false;
   private initialized = false;
   private hornActive = false;
   private hornTimer = 0;
   private hornStopFns: Array<() => void> = [];
+  private mudSplashCooldown = 0;
 
   public isMuted(): boolean {
     return this.muted;
@@ -92,13 +95,35 @@ export class BusAudioEngine {
       this.gravelGain.connect(this.masterGain);
       gravelSrc.start();
 
+      // Wet tire / muddy rut slosh bed (scaled by wheel speed, mud depth & slip intensity)
+      const mudSrc = this.ctx.createBufferSource();
+      mudSrc.buffer = this.noiseBuffer;
+      mudSrc.loop = true;
+      this.mudFilter = this.ctx.createBiquadFilter();
+      this.mudFilter.type = 'bandpass';
+      this.mudFilter.frequency.value = 540;
+      this.mudFilter.Q.value = 1.65;
+      this.mudGain = this.ctx.createGain();
+      this.mudGain.gain.value = 0;
+      mudSrc.connect(this.mudFilter);
+      this.mudFilter.connect(this.mudGain);
+      this.mudGain.connect(this.masterGain);
+      mudSrc.start();
+
       this.initialized = true;
     } catch {
       // Gracefully disable audio if unsupported
     }
   }
 
-  public updateEngine(speedKmh: number, throttle: number, active: boolean, dt: number) {
+  public updateEngine(
+    speedKmh: number,
+    throttle: number,
+    active: boolean,
+    dt: number,
+    mudDepth = 0,
+    slipIntensity = 0
+  ) {
     if (!this.initialized || !this.ctx || !this.engineOsc1 || !this.engineOsc2 || !this.engineGain || !this.engineFilter || !this.gravelGain) {
       return;
     }
@@ -115,8 +140,21 @@ export class BusAudioEngine {
     this.engineOsc2.frequency.setTargetAtTime(baseHz * 2.02, t, 0.07);
     this.engineFilter.frequency.setTargetAtTime(140 + throttle * 210 + absSpeed * 2.6, t, 0.08);
 
-    const gravelVol = active ? Math.min(0.14, absSpeed * 0.0022) : 0;
+    const gravelVol = active ? Math.min(0.14, absSpeed * 0.0022) * (1 - Math.min(0.75, mudDepth)) : 0;
     this.gravelGain.gain.setTargetAtTime(gravelVol, t, 0.1);
+
+    // Continuous wet tire mud-squelch bed scaled by wheel speed, mud depth & slip intensity
+    if (this.mudGain && this.mudFilter) {
+      const wheelActivity = Math.max(Math.min(1, absSpeed / 26), slipIntensity * 0.85);
+      const mudVol = active && mudDepth > 0.04 ? Math.min(0.22, mudDepth * (0.06 + wheelActivity * 0.16)) : 0;
+      const mudFreq = 320 + wheelActivity * 680 + mudDepth * 190 + Math.sin(t * 14) * 90;
+      this.mudGain.gain.setTargetAtTime(mudVol, t, 0.06);
+      this.mudFilter.frequency.setTargetAtTime(mudFreq, t, 0.05);
+    }
+
+    if (this.mudSplashCooldown > 0) {
+      this.mudSplashCooldown = Math.max(0, this.mudSplashCooldown - dt);
+    }
 
     // Handle sustained multi-tone Bangladeshi horn pattern while held
     if (this.hornActive) {
@@ -432,6 +470,112 @@ export class BusAudioEngine {
     g.connect(this.masterGain);
     osc.start(t);
     osc.stop(t + 0.12);
+  }
+
+  /** Crisp mechanical clunk when the driver shifts manual gears (1->2->3->4->5) */
+  public playGearShiftClick(upshift: boolean) {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const t = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(upshift ? 290 : 210, t);
+    osc.frequency.exponentialRampToValueAtTime(upshift ? 120 : 95, t + 0.08);
+    g.gain.setValueAtTime(0.11, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.095);
+    osc.connect(g);
+    g.connect(this.masterGain);
+    osc.start(t);
+    osc.stop(t + 0.11);
+  }
+
+  /**
+   * Wet tire splash / mud squelch SFX: tries offline local `./audio/mud_splash.mp3` first
+   * and falls back seamlessly to a procedural Web Audio squelch/splash synthesizer.
+   */
+  public playMudSplash(intensity: number, wheelSpeedNorm: number) {
+    if (this.muted || this.mudSplashCooldown > 0) return;
+    this.mudSplashCooldown = 0.24;
+    const k = Math.max(0.2, Math.min(1, intensity));
+    const spd = Math.max(0.2, Math.min(1.2, wheelSpeedNorm));
+    this.playLocalOrSynth('mud_splash.mp3', () => {
+      if (!this.ctx || !this.masterGain || this.muted || !this.noiseBuffer) return;
+      const t = this.ctx.currentTime;
+
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const filt = this.ctx.createBiquadFilter();
+      filt.type = 'bandpass';
+      filt.frequency.setValueAtTime(380 + spd * 520, t);
+      filt.frequency.exponentialRampToValueAtTime(1280 + k * 420, t + 0.06);
+      filt.frequency.exponentialRampToValueAtTime(240, t + 0.22);
+      filt.Q.value = 1.9;
+
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.18 * k, t + 0.03);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
+
+      src.connect(filt);
+      filt.connect(g);
+      g.connect(this.masterGain);
+      src.start(t);
+      src.stop(t + 0.26);
+    });
+  }
+
+  /** Heavy suction/squelch burst during Gear-Rocking inside deep mud */
+  public playMudRockSquelch(dir: 1 | -1, alternated: boolean) {
+    if (this.muted) return;
+    this.playLocalOrSynth('mud_squelch.mp3', () => {
+      if (!this.ctx || !this.masterGain || this.muted) return;
+      const t = this.ctx.currentTime;
+
+      // Wet low-end suction wobble
+      const osc = this.ctx.createOscillator();
+      const og = this.ctx.createGain();
+      osc.type = 'sine';
+      const base = dir === 1 ? 135 : 108;
+      osc.frequency.setValueAtTime(base, t);
+      osc.frequency.exponentialRampToValueAtTime(alternated ? base * 1.95 : base * 1.35, t + 0.09);
+      osc.frequency.exponentialRampToValueAtTime(48, t + 0.26);
+      og.gain.setValueAtTime(alternated ? 0.2 : 0.12, t);
+      og.gain.exponentialRampToValueAtTime(0.001, t + 0.28);
+      osc.connect(og);
+      og.connect(this.masterGain);
+      osc.start(t);
+      osc.stop(t + 0.3);
+
+      // Slurry splatter noise burst
+      if (this.noiseBuffer) {
+        const src = this.ctx.createBufferSource();
+        src.buffer = this.noiseBuffer;
+        const filt = this.ctx.createBiquadFilter();
+        filt.type = 'bandpass';
+        filt.frequency.setValueAtTime(dir === 1 ? 640 : 480, t);
+        filt.frequency.exponentialRampToValueAtTime(1420, t + 0.1);
+        filt.frequency.exponentialRampToValueAtTime(290, t + 0.25);
+        filt.Q.value = 2.4;
+        const ng = this.ctx.createGain();
+        ng.gain.setValueAtTime(alternated ? 0.22 : 0.14, t);
+        ng.gain.exponentialRampToValueAtTime(0.001, t + 0.26);
+        src.connect(filt);
+        filt.connect(ng);
+        ng.connect(this.masterGain);
+        src.start(t);
+        src.stop(t + 0.28);
+      }
+    });
+  }
+
+  /** Cleanly duck continuous engine/gravel/mud audio when paused */
+  public duckForPause() {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    this.engineGain?.gain.setTargetAtTime(0, t, 0.06);
+    this.gravelGain?.gain.setTargetAtTime(0, t, 0.06);
+    this.mudGain?.gain.setTargetAtTime(0, t, 0.06);
+    this.setHorn(false);
   }
 
   public dispose() {

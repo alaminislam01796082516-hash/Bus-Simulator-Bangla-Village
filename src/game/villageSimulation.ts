@@ -41,6 +41,8 @@ export interface VillageSimSnapshot {
   inGarageZone: boolean;
   inFuelZone: boolean;
   refueling: boolean;
+  muddiness: number; // 0..100
+  washing: boolean;
   nextGarageDistMeters: number | null;
   nextFuelDistMeters: number | null;
 }
@@ -198,6 +200,8 @@ export class VillageSimulationController {
   public inGarageZone = false;
   public inFuelZone = false;
   public refueling = false;
+  public muddiness = 0; // 0..100 persistent splatter accumulated from mud/potholes
+  public washing = false;
   public faultWobblePhase = 0;
 
   private lowFuelWarned = false;
@@ -217,10 +221,35 @@ export class VillageSimulationController {
     this.inGarageZone = false;
     this.inFuelZone = false;
     this.refueling = false;
+    this.muddiness = 0;
+    this.washing = false;
     this.faultWobblePhase = 0;
     this.lowFuelWarned = false;
     this.emptyFuelWarned = false;
     this.doneHoldTimer = 0;
+  }
+
+  public addMuddiness(delta: number) {
+    if (delta <= 0) return;
+    this.muddiness = Math.min(100, this.muddiness + delta);
+  }
+
+  /** Wash mud splatter off the bus body while stopped inside a garage bay. */
+  public stepWash(dt: number, inGarageStopped: boolean): { muddiness: number; cleanedJustNow: boolean } {
+    if (!inGarageStopped || this.muddiness <= 0.1) {
+      this.washing = false;
+      if (this.muddiness <= 0.1) this.muddiness = 0;
+      return { muddiness: this.muddiness, cleanedJustNow: false };
+    }
+    this.washing = true;
+    const prev = this.muddiness;
+    this.muddiness = Math.max(0, this.muddiness - 24 * dt);
+    const cleanedJustNow = prev > 0.1 && this.muddiness <= 0.1;
+    if (cleanedJustNow) {
+      this.muddiness = 0;
+      this.washing = false;
+    }
+    return { muddiness: this.muddiness, cleanedJustNow };
   }
 
   public addCargo(sacks: number, weightKg: number) {
@@ -252,7 +281,8 @@ export class VillageSimulationController {
     dt: number,
     throttle: number,
     speedKmh: number,
-    isStoppedAtPump: boolean
+    isStoppedAtPump: boolean,
+    mudLoadFactor = 1.0
   ): FuelStepResult {
     let emptyJustNow = false;
     let lowJustNow = false;
@@ -282,7 +312,10 @@ export class VillageSimulationController {
       const baseIdleDrain = 0.045;
       const driveDrain = throttle * 0.42 + Math.min(0.16, speedKmh * 0.0022);
       const prev = this.fuel;
-      this.fuel = Math.max(0, this.fuel - (baseIdleDrain + driveDrain) * weightFactor * faultFactor * dt);
+      this.fuel = Math.max(
+        0,
+        this.fuel - (baseIdleDrain + driveDrain) * weightFactor * faultFactor * mudLoadFactor * dt
+      );
       if (prev > 0 && this.fuel <= 0) {
         emptyJustNow = true;
         this.emptyFuelWarned = true;
@@ -408,6 +441,8 @@ export class VillageSimulationController {
       inGarageZone: this.inGarageZone,
       inFuelZone: this.inFuelZone,
       refueling: this.refueling,
+      muddiness: Math.round(this.muddiness),
+      washing: this.washing,
       nextGarageDistMeters: nextGarage ? Math.max(0, Math.round(Math.abs(nextGarage.z - playerZ))) : null,
       nextFuelDistMeters: nextFuel ? Math.max(0, Math.round(Math.abs(nextFuel.z - playerZ))) : null,
     };

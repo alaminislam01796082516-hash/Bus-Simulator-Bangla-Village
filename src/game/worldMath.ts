@@ -51,9 +51,10 @@ export function roadBaseHeight(z: number): number {
 export interface PotholeSample {
   depth: number; // negative = dip, positive = tiny ridge
   roughness: number; // 0..1 bump severity
+  variant?: 'shallow' | 'deep' | 'wide';
 }
 
-/** Deterministic broken kacha road pothole & rut profile. */
+/** Deterministic broken kacha road pothole & rut profile (shallow, deep, and wide variants). */
 export function potholeAt(x: number, z: number): PotholeSample {
   const cx = roadCenterX(z);
   const lx = x - cx;
@@ -72,32 +73,53 @@ export function potholeAt(x: number, z: number): PotholeSample {
   // Periodic uneven washboard/kacha corrugations
   const wash = Math.sin(z * 0.24 + lx * 0.6) * 0.035;
 
-  // Deterministic potholes in grid cells along the road
+  // Deterministic potholes in grid cells along the road with shallow / deep / wide varieties
   const cellZ = Math.floor(z / 11.5);
   const cellX = lx < -0.2 ? -1 : lx > 0.2 ? 1 : 0;
   const rng = hash2D(cellX * 3.7 + 11.2, cellZ * 5.3);
   let holeDepth = 0;
   let roughness = 0;
+  let variant: 'shallow' | 'deep' | 'wide' | undefined;
 
-  if (rng > 0.62) {
+  if (rng > 0.56) {
+    const typeRoll = hash1D(cellZ * 29.7 + cellX * 4.1);
     const holeZ = (cellZ + 0.2 + hash1D(cellZ * 19.3) * 0.6) * 11.5;
     const holeX = cx + (hash1D(cellZ * 7.1 + cellX) - 0.5) * 6.8;
-    const radius = 0.95 + hash1D(cellZ * 13.7) * 1.15;
+
+    let radius = 1.05;
+    let maxSeverity = 0.16;
+    if (typeRoll > 0.72) {
+      // Deep sharp pothole
+      variant = 'deep';
+      radius = 0.9 + hash1D(cellZ * 13.7) * 0.55;
+      maxSeverity = 0.27 + (rng - 0.56) * 0.32;
+    } else if (typeRoll > 0.38) {
+      // Wide broken road depression
+      variant = 'wide';
+      radius = 1.85 + hash1D(cellZ * 13.7) * 0.95;
+      maxSeverity = 0.17 + (rng - 0.56) * 0.24;
+    } else {
+      // Shallow kacha dip
+      variant = 'shallow';
+      radius = 1.0 + hash1D(cellZ * 13.7) * 0.65;
+      maxSeverity = 0.1 + (rng - 0.56) * 0.18;
+    }
+
     const dx = x - holeX;
     const dz = z - holeZ;
     const distSq = dx * dx + dz * dz;
     const rSq = radius * radius;
     if (distSq < rSq) {
       const t = 1 - distSq / rSq;
-      const severity = 0.14 + (rng - 0.62) * 0.55;
-      holeDepth = -severity * t * t;
-      roughness = Math.min(1, t * (severity / 0.26));
+      holeDepth = -maxSeverity * t * t;
+      roughness = Math.min(1, t * (maxSeverity / 0.24));
     }
   }
 
   return {
     depth: (rutDepth + wash + holeDepth) * startEase,
     roughness: roughness * startEase,
+    variant: startEase > 0.1 ? variant : undefined,
   };
 }
 
