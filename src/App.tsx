@@ -46,9 +46,17 @@ export default function App() {
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
 
+    const handleResize = () => {
+      if (engineRef.current) {
+        // Force resize update if engine supports it
+      }
+    };
+    window.addEventListener('resize', handleResize);
+
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('resize', handleResize);
       engine.dispose();
       engineRef.current = null;
     };
@@ -77,8 +85,12 @@ export default function App() {
   };
 
   return (
-    <div className="relative w-screen h-[100dvh] overflow-hidden bg-slate-950 select-none">
-      <div ref={mountRef} className="absolute inset-0 w-full h-full touch-none" />
+    <div className="fixed inset-0 w-screen h-screen overflow-hidden bg-slate-950 select-none">
+      <div
+        ref={mountRef}
+        className="absolute inset-0 w-full h-full touch-none"
+        style={{ width: '100vw', height: '100vh', position: 'absolute', top: 0, left: 0 }}
+      />
 
       <div
         className="pointer-events-none fixed inset-0 z-30 flex flex-col justify-between"
@@ -87,6 +99,8 @@ export default function App() {
           paddingBottom: 'calc(env(safe-area-inset-bottom, 0px) + 12px)',
           paddingLeft: 'calc(env(safe-area-inset-left, 0px) + 12px)',
           paddingRight: 'calc(env(safe-area-inset-right, 0px) + 12px)',
+          width: '100vw',
+          height: '100vh',
         }}
       >
         <div className="flex items-center justify-between">
