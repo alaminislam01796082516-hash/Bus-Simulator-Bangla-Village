@@ -1,22 +1,27 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Camera,
   DoorClosed,
   DoorOpen,
   Eye,
   EyeOff,
+  Fuel,
   Lightbulb,
   Megaphone,
   Moon,
+  Package,
   Pause,
   Play,
   RotateCcw,
   Sun,
   Volume2,
   VolumeX,
+  Wrench,
 } from 'lucide-react';
 import { GramBanglaBusEngine } from './game/engine';
 import { CameraMode, HudSnapshot, MAX_PASSENGERS, ROUTE_STOPS } from './game/types';
+import { REPAIR_STAGE_LABELS_BN } from './game/villageSimulation';
 
 const INITIAL_HUD: HudSnapshot = {
   phase: 'title',
@@ -45,6 +50,17 @@ const INITIAL_HUD: HudSnapshot = {
   headlightsOn: false,
   caption: null,
   elapsedSeconds: 0,
+  fuel: 100,
+  cargoWeightKg: 0,
+  sackCount: 0,
+  faultType: 'none',
+  repairStage: 'idle',
+  repairProgress: 0,
+  inGarageZone: false,
+  inFuelZone: false,
+  refueling: false,
+  nextGarageDistMeters: null,
+  nextFuelDistMeters: null,
 };
 
 function formatDist(meters: number): string {
@@ -180,13 +196,19 @@ export default function App() {
   );
 
   const captionBorder =
-    hud.caption?.tone === 'urge3'
-      ? 'border-[#d65745] bg-[rgba(48,18,16,0.88)]'
-      : hud.caption?.tone === 'urge2' || hud.caption?.tone === 'bump'
-        ? 'border-[#d49635] bg-[rgba(38,28,16,0.86)]'
-        : hud.caption?.tone === 'helper'
-          ? 'border-[#4a8f63] bg-[rgba(18,34,24,0.84)]'
-          : 'border-[#c4ab7e]/45 bg-[rgba(20,24,18,0.84)]';
+    hud.caption?.tone === 'urge3' || hud.caption?.tone === 'fault'
+      ? 'border-[#d65745] bg-[rgba(48,18,16,0.9)]'
+      : hud.caption?.tone === 'taunt'
+        ? 'border-[#e6b34c] bg-[rgba(44,30,14,0.9)]'
+        : hud.caption?.tone === 'repair'
+          ? 'border-[#5aa4d4] bg-[rgba(16,32,46,0.9)]'
+          : hud.caption?.tone === 'fuel'
+            ? 'border-[#d99d36] bg-[rgba(40,30,14,0.9)]'
+            : hud.caption?.tone === 'urge2' || hud.caption?.tone === 'bump'
+              ? 'border-[#d49635] bg-[rgba(38,28,16,0.86)]'
+              : hud.caption?.tone === 'helper'
+                ? 'border-[#4a8f63] bg-[rgba(18,34,24,0.84)]'
+                : 'border-[#c4ab7e]/45 bg-[rgba(20,24,18,0.84)]';
 
   // Hide Controls uses strictly opacity-0 + pointer-events-auto (NEVER display:none or visibility:hidden)
   const hudFadeClass = hideControls ? 'opacity-0' : 'opacity-100';
@@ -384,6 +406,71 @@ export default function App() {
                     ৳{hud.totalFareEarned}
                   </span>
                 </div>
+
+                {/* Compact Fuel & Cargo Sacks Row */}
+                <div className="flex items-center gap-2 pt-0.5 text-[10px] sm:text-[11px] text-[#d6cbb2]">
+                  <div className="flex items-center gap-1 flex-1 min-w-0">
+                    <Fuel className={`w-3 h-3 shrink-0 ${hud.fuel <= 18 ? 'text-[#e05d4f]' : hud.refueling ? 'text-[#7fd49a]' : 'text-[#e8c682]'}`} />
+                    <div className="flex-1 h-1.5 bg-white/15 rounded-full overflow-hidden min-w-[44px]">
+                      <div
+                        className={`h-full transition-transform duration-150 origin-left ${
+                          hud.fuel <= 18 ? 'bg-[#d65745]' : hud.refueling ? 'bg-[#6eb87d]' : 'bg-[#d9a43b]'
+                        }`}
+                        style={{ transform: `scaleX(${Math.max(0, Math.min(1, hud.fuel / 100))})` }}
+                      />
+                    </div>
+                    <span className={`font-mono-num whitespace-nowrap ${hud.fuel <= 18 ? 'text-[#ff9c90] font-semibold' : ''}`}>
+                      {hud.fuel}%
+                    </span>
+                  </div>
+
+                  {hud.cargoWeightKg > 0 && (
+                    <span className="flex items-center gap-1 font-mono-num text-[#e6c98e] whitespace-nowrap shrink-0">
+                      <Package className="w-3 h-3" />
+                      {hud.sackCount} বস্তা · {hud.cargoWeightKg} কেজি
+                    </span>
+                  )}
+                </div>
+
+                {/* Active Fault / Fuel Empty / Repair Guidance */}
+                {hud.repairStage !== 'idle' && hud.repairStage !== 'done' ? (
+                  <div className="flex flex-col gap-1 pt-0.5">
+                    <div className="flex items-center gap-1 text-[10px] sm:text-[11px] text-[#9ad0f5] font-semibold">
+                      <Wrench className="w-3 h-3 shrink-0" />
+                      <span className="truncate">{REPAIR_STAGE_LABELS_BN[hud.repairStage]}</span>
+                    </div>
+                    <div className="w-full h-1.5 bg-white/15 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-[#5aa4d4] transition-transform duration-150 origin-left"
+                        style={{ transform: `scaleX(${Math.max(0.03, hud.repairProgress)})` }}
+                      />
+                    </div>
+                  </div>
+                ) : hud.faultType !== 'none' ? (
+                  <div className="flex items-center gap-1 pt-0.5 text-[10px] sm:text-[11px] text-[#ff9c90] font-semibold">
+                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                    <span className="truncate">
+                      {hud.faultType === 'puncture' ? 'চাকা পাংচার!' : 'ইঞ্জিন ত্রুটি!'}{' '}
+                      {hud.inGarageZone
+                        ? 'থামুন, মেরামত শুরু হবে'
+                        : hud.nextGarageDistMeters !== null
+                          ? `গ্যারেজ ${formatDist(hud.nextGarageDistMeters)}`
+                          : 'গ্যারেজে থামুন'}
+                    </span>
+                  </div>
+                ) : hud.fuel <= 0 ? (
+                  <div className="flex items-center gap-1 pt-0.5 text-[10px] sm:text-[11px] text-[#ffb38a] font-semibold">
+                    <Fuel className="w-3 h-3 shrink-0" />
+                    <span className="truncate">
+                      জ্বালানি শেষ!{' '}
+                      {hud.nextFuelDistMeters !== null ? `পাম্প ${formatDist(hud.nextFuelDistMeters)}` : 'পাম্পে যান'}
+                    </span>
+                  </div>
+                ) : hud.refueling ? (
+                  <div className="text-[10px] sm:text-[11px] text-[#8fd19a] font-semibold pt-0.5">
+                    ডিজেল ভরা হচ্ছে… ({hud.fuel}%)
+                  </div>
+                ) : null}
 
                 {hud.urgeStage > 0 || hud.patience < 95 ? (
                   <div className="flex items-center gap-2 pt-0.5">
