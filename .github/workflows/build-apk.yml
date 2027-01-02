@@ -25,6 +25,7 @@ jobs:
         run: |
           npm install --legacy-peer-deps
           npm run build
+          ls -la dist
           npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
           if [ ! -f capacitor.config.ts ] && [ ! -f capacitor.config.json ]; then
             npx cap init "Itihas Paribahan" "com.alamin.itihasbus" --web-dir="dist"
