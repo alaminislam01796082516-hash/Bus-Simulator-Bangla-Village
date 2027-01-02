@@ -140,8 +140,12 @@ function pickRandom<T>(arr: T[]): T {
 export class GramBanglaBusEngine {
   private container: HTMLElement;
   private onSnapshot: (snap: HudSnapshot) => void;
+  private onError?: (message: string) => void;
 
   private isSoftwareGl: boolean;
+  private isMobileDevice: boolean;
+  private contextLost = false;
+  private resizeObserver: ResizeObserver | null = null;
   private renderer: THREE.WebGLRenderer;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
@@ -295,37 +299,70 @@ export class GramBanglaBusEngine {
   private animTime = 0;
   private disposed = false;
 
-  constructor(container: HTMLElement, onSnapshot: (snap: HudSnapshot) => void) {
+  constructor(
+    container: HTMLElement,
+    onSnapshot: (snap: HudSnapshot) => void,
+    onError?: (message: string) => void
+  ) {
     this.container = container;
     this.onSnapshot = onSnapshot;
+    this.onError = onError;
+    this.isMobileDevice = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
 
-    // Detect software WebGL strictly for rendering cost (never alters scene content/logic)
+    // Create a single WebGLRenderer with safe fallback (avoids exhausting Android WebView context limits)
+    let renderer: THREE.WebGLRenderer | null = null;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: !this.isMobileDevice,
+        alpha: false,
+        stencil: false,
+        powerPreference: 'high-performance',
+      });
+    } catch {
+      try {
+        renderer = new THREE.WebGLRenderer({
+          antialias: false,
+          alpha: false,
+          stencil: false,
+          powerPreference: 'default',
+        });
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `WebGL context could not be created in this WebView (${detail}). Please ensure hardware acceleration is enabled.`
+        );
+      }
+    }
+    this.renderer = renderer;
+
+    // Inspect created context to detect software renderers without allocating a second probe canvas
     this.isSoftwareGl = (() => {
       try {
-        const probe = document.createElement('canvas');
-        const gl = probe.getContext('webgl2');
+        const gl = this.renderer.getContext();
         if (!gl) return true;
         const ext = gl.getExtension('WEBGL_debug_renderer_info');
         const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
-        const gpu = String(gl.getParameter(param));
-        gl.getExtension('WEBGL_lose_context')?.loseContext();
+        const gpu = String(gl.getParameter(param) || '');
         return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
       } catch {
         return true;
       }
     })();
 
-    this.renderer = new THREE.WebGLRenderer({
-      antialias: !this.isSoftwareGl,
-      powerPreference: 'high-performance',
-    });
+    const maxDpr = this.isSoftwareGl ? 1 : this.isMobileDevice ? 1.5 : 2;
+    const initW = Math.max(1, Math.floor(container.clientWidth || window.innerWidth || 1));
+    const initH = Math.max(1, Math.floor(container.clientHeight || window.innerHeight || 1));
+
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
+    this.renderer.setSize(initW, initH, false);
+    this.renderer.domElement.style.display = 'block';
+    this.renderer.domElement.style.width = '100%';
+    this.renderer.domElement.style.height = '100%';
     this.renderer.domElement.style.touchAction = 'none';
     this.renderer.domElement.style.userSelect = 'none';
     this.renderer.domElement.style.webkitUserSelect = 'none';
@@ -336,13 +373,17 @@ export class GramBanglaBusEngine {
     this.scene.background = horizonColor;
     this.scene.fog = new THREE.FogExp2(horizonColor, 0.0046);
 
-    // Studio/outdoor PMREM environment for metal rust & windshield reflections
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    pmrem.dispose();
+    // Studio/outdoor PMREM environment for metal rust & windshield reflections (guarded for older Android GPUs)
+    try {
+      const pmrem = new THREE.PMREMGenerator(this.renderer);
+      this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+      pmrem.dispose();
+    } catch {
+      this.scene.environment = null;
+    }
 
     // Camera & detachable Free Inspection OrbitControls (Mode 2: Anywhere around bus & terrain)
-    const aspect = (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight);
+    const aspect = initW / Math.max(1, initH);
     this.camera = new THREE.PerspectiveCamera(62, aspect, 0.25, 520);
     this.orbitControls = new OrbitControls(this.camera, this.renderer.domElement);
     this.orbitControls.enableDamping = !this.isSoftwareGl;
@@ -596,8 +637,14 @@ export class GramBanglaBusEngine {
       this.renderer.compile(this.scene, this.camera);
     }
 
-    // Bind events
+    // Bind events (ResizeObserver + window resize + orientationchange + context recovery for Android WebView)
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => this.handleResize());
+      this.resizeObserver.observe(this.container);
+    }
     window.addEventListener('resize', this.handleResize);
+    window.addEventListener('orientationchange', this.handleOrientationChange);
+    document.addEventListener('visibilitychange', this.handleVisibilityChange);
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('blur', this.handleWindowBlur);
@@ -607,8 +654,10 @@ export class GramBanglaBusEngine {
     window.addEventListener('pointercancel', this.handlePointerUp);
     document.addEventListener('touchmove', this.handleTouchMove, { passive: false });
     this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost);
+    this.renderer.domElement.addEventListener('webglcontextrestored', this.handleContextRestored);
 
     this.lastTimeMs = performance.now();
+    this.handleResize();
     this.emitSnapshot();
     this.startLoop();
   }
@@ -1027,14 +1076,21 @@ export class GramBanglaBusEngine {
 
   private startLoop() {
     const tick = () => {
-      if (this.disposed) return;
+      if (this.disposed || this.contextLost) return;
       const now = performance.now();
       const rawDt = (now - this.lastTimeMs) / 1000;
       this.lastTimeMs = now;
       const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
 
-      this.stepSimulation(dt);
-      this.renderer.render(this.scene, this.camera);
+      try {
+        this.stepSimulation(dt);
+        this.renderer.render(this.scene, this.camera);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unexpected WebGL rendering failure.';
+        console.error('Render loop error:', err);
+        this.onError?.(msg);
+        return;
+      }
 
       if (this.isSoftwareGl) {
         this.afterDraw(tick);
@@ -3177,11 +3233,31 @@ export class GramBanglaBusEngine {
 
   // Event handlers
   private handleResize = () => {
-    const w = this.container.clientWidth || window.innerWidth;
-    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    if (this.disposed || this.contextLost) return;
+    const rawW = this.container.clientWidth || window.innerWidth;
+    const rawH = this.container.clientHeight || window.innerHeight;
+    if (rawW < 2 || rawH < 2) return;
+    const w = Math.floor(rawW);
+    const h = Math.floor(rawH);
+    const maxDpr = this.isSoftwareGl ? 1 : this.isMobileDevice ? 1.5 : 2;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
-    this.renderer.setSize(w, h);
+    this.renderer.setSize(w, h, false);
+  };
+
+  private handleOrientationChange = () => {
+    // Allow Android WebView one tick to settle rotated viewport dimensions
+    window.setTimeout(() => this.handleResize(), 120);
+  };
+
+  private handleVisibilityChange = () => {
+    if (document.hidden) {
+      this.handleWindowBlur();
+    } else if (!this.disposed && !this.contextLost) {
+      this.lastTimeMs = performance.now();
+      this.handleResize();
+    }
   };
 
   private handleKeyDown = (e: KeyboardEvent) => {
@@ -3266,13 +3342,31 @@ export class GramBanglaBusEngine {
 
   private handleContextLost = (e: Event) => {
     e.preventDefault();
+    this.contextLost = true;
+    cancelAnimationFrame(this.frameId);
+    window.clearTimeout(this.frameId);
+    this.handleWindowBlur();
+    this.onError?.('WebGL context lost on this device. Tap retry or return to restore 3D graphics.');
+  };
+
+  private handleContextRestored = () => {
+    if (this.disposed) return;
+    this.contextLost = false;
+    this.onError?.('');
+    this.handleResize();
+    this.lastTimeMs = performance.now();
+    this.startLoop();
   };
 
   public dispose() {
     this.disposed = true;
     cancelAnimationFrame(this.frameId);
     window.clearTimeout(this.frameId);
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     window.removeEventListener('resize', this.handleResize);
+    window.removeEventListener('orientationchange', this.handleOrientationChange);
+    document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('blur', this.handleWindowBlur);
@@ -3282,6 +3376,7 @@ export class GramBanglaBusEngine {
     window.removeEventListener('pointercancel', this.handlePointerUp);
     document.removeEventListener('touchmove', this.handleTouchMove);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
+    this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestored);
 
     this.orbitControls.dispose();
     this.traffic.dispose();
